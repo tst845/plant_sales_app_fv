@@ -1,10 +1,11 @@
 // lib/models/product.dart
-
+import '../utils/data_normalizer.dart';
 // НОВЫЙ КЛАСС: Модель действующего вещества
 class ProductActiveIngredient {
   final String name;
   final double? concentration;
   final String unit;
+  
 
   ProductActiveIngredient({
     required this.name,
@@ -22,6 +23,7 @@ class Product {
   final String? manufacturer;
   final String? package;
   final String? consumptionRate;
+  final String? rateUnit;  // НОВОЕ: "л/га", "мг", "кг/т"
   final double? price;
   final String? description;
   final List<String> cultures;    
@@ -36,6 +38,7 @@ class Product {
     this.manufacturer,
     this.package,
     this.consumptionRate,
+    this.rateUnit, 
     this.price,
     this.description,
     this.cultures = const [],
@@ -56,6 +59,7 @@ class Product {
       manufacturer: map['manufacturer'] as String?,
       package: map['package'] as String?,
       consumptionRate: map['consumption_rate'] as String?,
+      rateUnit: DataNormalizer.normalizeRateUnit(map['rate_unit'] as String?), 
       price: (map['price'] as num?)?.toDouble(),
       description: map['description'] as String?,
       cultures: cultures,
@@ -72,6 +76,7 @@ class Product {
       'manufacturer': manufacturer,
       'package': package,
       'consumption_rate': consumptionRate,
+      'rate_unit': rateUnit,
       'price': price,
       'description': description,
     };
@@ -85,6 +90,7 @@ class Product {
     String? manufacturer,
     String? package,
     String? consumptionRate,
+    String? rateUnit,
     double? price,
     String? description,
     List<String>? cultures,
@@ -99,6 +105,7 @@ class Product {
       manufacturer: manufacturer ?? this.manufacturer,
       package: package ?? this.package,
       consumptionRate: consumptionRate ?? this.consumptionRate,
+      rateUnit: rateUnit ?? this.rateUnit,
       price: price ?? this.price,
       description: description ?? this.description,
       cultures: cultures ?? this.cultures,

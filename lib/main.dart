@@ -25,6 +25,9 @@ import 'services/order_import_service.dart';
 import 'services/share_intent_service.dart';
 import 'widgets/import_wizard_dialog.dart';
 
+import 'services/file_format_detector.dart';
+import 'screens/need_import_handler.dart'; 
+
 final ValueNotifier<int> mainScreenTabNotifier = ValueNotifier<int>(0);
 
 void main() async {
@@ -151,64 +154,81 @@ class _MainScreenState extends State<MainScreen> {
     if (!mounted) return;
 
     final fileName = path.split(Platform.pathSeparator).last;
+    
+    String description = 'Файл «$fileName»';
+    if (format == FileFormat.catalog) description += ' похож на каталог препаратов.';
+    if (format == FileFormat.orders) description += ' похож на резервную копию заказов.';
+    if (format == FileFormat.need) description += ' похож на потребность (список для заказа).';
+    if (format == FileFormat.unknown) description += '. Тип файла не распознан автоматически.';
 
-    // Показываем пользователю только те варианты, которые соответствуют
-    // распознанному формату. Это защищает и от путаницы,
-    // и от попытки «импортировать заказы как каталог» (см. ниже).
-    final canImportAsCatalog = format != FileFormat.orders;
-    final canImportAsOrders  = format != FileFormat.catalog;
+    FileFormat selected = format == FileFormat.unknown ? FileFormat.catalog : format;
 
-    String description;
-    switch (format) {
-      case FileFormat.catalog:
-        description = 'Файл «$fileName» похож на каталог препаратов.';
-        break;
-      case FileFormat.orders:
-        description = 'Файл «$fileName» похож на выгрузку заказов.';
-        break;
-      case FileFormat.unknown:
-        description = 'Тип файла «$fileName» не удалось определить автоматически.';
-        break;
-    }
-
-    final action = await showDialog<String>(
+    final action = await showDialog<FileFormat>(
       context: context,
       barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Получен файл'),
-        content: Text(description),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, null),
-            child: const Text('Отмена'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => AlertDialog(
+          title: const Text('Импорт файла'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(description, style: const TextStyle(fontSize: 14)),
+              const SizedBox(height: 16),
+              const Text('Что вы хотите импортировать?', style: TextStyle(fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              RadioListTile<FileFormat>(
+                title: const Text('Каталог препаратов'),
+                subtitle: format == FileFormat.catalog ? const Text('(Рекомендуется)') : null,
+                value: FileFormat.catalog,
+                groupValue: selected,
+                onChanged: (v) => setModalState(() => selected = v!),
+                dense: true,
+              ),
+              RadioListTile<FileFormat>(
+                title: const Text('Потребность (список для заказа)'),
+                subtitle: format == FileFormat.need ? const Text('(Рекомендуется)') : null,
+                value: FileFormat.need,
+                groupValue: selected,
+                onChanged: (v) => setModalState(() => selected = v!),
+                dense: true,
+              ),
+              RadioListTile<FileFormat>(
+                title: const Text('Восстановление заказов'),
+                subtitle: format == FileFormat.orders ? const Text('(Рекомендуется)') : null,
+                value: FileFormat.orders,
+                groupValue: selected,
+                onChanged: (v) => setModalState(() => selected = v!),
+                dense: true,
+              ),
+            ],
           ),
-          if (canImportAsOrders)
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, 'orders'),
-              child: const Text('Импорт как заказы'),
-            ),
-          if (canImportAsCatalog)
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Отмена')),
             ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, 'catalog'),
-              child: const Text('Импорт как каталог'),
+              onPressed: () => Navigator.pop(ctx, selected),
+              child: const Text('Продолжить'),
             ),
-        ],
+          ],
+        ),
       ),
     );
 
     if (!mounted || action == null) return;
 
-    if (action == 'orders') {
-      await OrderImportService.importOrders(context, filePath: path);
-    } else if (action == 'catalog') {
+    // Перенаправляем в нужный обработчик
+    if (action == FileFormat.catalog) {
       await showDialog(
         context: context,
         barrierDismissible: false,
         builder: (_) => ImportWizardDialog(initialFilePath: path),
       );
+    } else if (action == FileFormat.orders) {
+      await OrderImportService.importOrders(context, filePath: path);
+    } else if (action == FileFormat.need) {
+      await NeedImportHandler.start(context, filePath: path);
     }
   }
-
 
   void _onItemTapped(int index) {
     mainScreenTabNotifier.value = index;

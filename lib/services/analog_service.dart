@@ -1,3 +1,4 @@
+// lib\services\analog_service.dart
 import '../models/product.dart';
 import '../database/database_helper.dart';
 import '../utils/data_normalizer.dart';
@@ -8,7 +9,7 @@ class AnalogService {
     'мефенпир', 'клоквинтосет', 'ципросульфамид', 'изоксадифен'
   ];
 
-    static Future<AnalogSearchResult> findAnalogs(AnalogTarget target) async {
+  static Future<AnalogSearchResult> findAnalogs(AnalogTarget target) async {
     final allProducts = await DatabaseHelper.instance.getAllProducts();
     final targetTypeNorm = DataNormalizer.normalizeProductType(target.type);
 
@@ -78,15 +79,34 @@ class AnalogService {
       }
       if (candAi.isEmpty) continue;
 
-      final matchLevel = _analyzeMatch(targetAiPerHa, targetRawConc, candAi, targetRate);
+      final unitsCompatible = RateUnitClassifier.areCompatible(target.rateUnit, p.rateUnit);
+
+      final matchLevel = _analyzeMatch(
+        targetAiPerHa,
+        targetRawConc,
+        candAi,
+        targetRate,
+        unitsCompatible: unitsCompatible,
+      );
+      
       if (matchLevel != null) {
+        // Восстанавливаем оригинальный регистр (N, P2O5, SO₃ вместо n, p2o5, so₃)
+        final originalMap = <String, String>{
+          for (var ing in target.ingredients)
+            if (ing.name.trim().isNotEmpty) ing.name.trim().toLowerCase(): ing.name.trim(),
+        };
+        final originalMatching = matchLevel.matchingIngredients
+            .map((k) => originalMap[k] ?? k)
+            .toList();
+
         results.add(AnalogResult(
           product: p,
           level: matchLevel.level,
           recommendedRate: matchLevel.recommendedRate,
           rateMultiplier: matchLevel.rateMultiplier,
-          matchingIngredients: matchLevel.matchingIngredients,
+          matchingIngredients: originalMatching,
           targetRateUnit: target.rateUnit,
+          uncomparableReason: matchLevel.reason,
         ));
       }
     }
@@ -119,41 +139,53 @@ class AnalogService {
   }
 
   static _MatchResult? _analyzeMatch(
-      Map<String, double> targetAi, 
-      Map<String, double> targetRaw,
-      Map<String, double> candAi, 
-      double targetRate) {
-    
+    Map<String, double> targetAi,
+    Map<String, double> targetRaw,
+    Map<String, double> candAi,
+    double targetRate, {
+    required bool unitsCompatible,
+  }) {
     final targetKeys = targetAi.keys.toSet();
     final candKeys = candAi.keys.toSet();
-    final isFullSetMatch = targetKeys.length == candKeys.length && targetKeys.containsAll(candKeys);
+    final isFullSetMatch =
+        targetKeys.length == candKeys.length && targetKeys.containsAll(candKeys);
+    final matchingKeys = targetKeys.intersection(candKeys);
 
-    if (isFullSetMatch) {
+    // Совпадений по ДВ вообще нет — не аналог
+    if (matchingKeys.isEmpty) return null;
+
+    // Все ДВ совпадают, но единицы не сравнимы — partialUncomparable
+    if (isFullSetMatch && !unitsCompatible) {
+      return _MatchResult(
+        level: AnalogMatchLevel.partialUncomparable,
+        matchingIngredients: matchingKeys.toList(),
+        reason: 'Единицы нормы расхода не совместимы (у исходного и кандидата разные)',
+      );
+    }
+
+    if (isFullSetMatch && unitsCompatible) {
       bool allConcMatch = true;
       bool allRatesEqual = true;
       double? firstCalcRate;
 
       for (var key in targetAi.keys) {
-        // ИСПРАВЛЕНО: Сравниваем сырые концентрации (62.5 и 62.5)
         final tRaw = targetRaw[key]!;
         final cRaw = candAi[key]!;
-        
+
         if ((tRaw - cRaw).abs() > (tRaw * 0.02)) allConcMatch = false;
 
-        // Расчет новой нормы: (г/га) / (г/л) = л/га
-        final calcRate = targetAi[key]! / cRaw;
+        final calcRate = double.parse((targetAi[key]! / cRaw).toStringAsFixed(3));
         if (firstCalcRate == null) {
           firstCalcRate = calcRate;
-        } else {
-          if ((firstCalcRate - calcRate).abs() > (firstCalcRate * 0.15)) {
-            allRatesEqual = false;
-          }
+        } else if ((firstCalcRate - calcRate).abs() > (firstCalcRate * 0.15)) {
+          allRatesEqual = false;
         }
       }
 
       if (allConcMatch) {
         return _MatchResult(level: AnalogMatchLevel.full);
-      } else if (allRatesEqual && firstCalcRate != null) {
+      }
+      if (allRatesEqual && firstCalcRate != null) {
         return _MatchResult(
           level: AnalogMatchLevel.recalculate,
           recommendedRate: firstCalcRate,
@@ -162,15 +194,11 @@ class AnalogService {
       }
     }
 
-    final matchingKeys = targetKeys.intersection(candKeys);
-    if (matchingKeys.isNotEmpty) {
-      return _MatchResult(
-        level: AnalogMatchLevel.partial,
-        matchingIngredients: matchingKeys.toList(),
-      );
-    }
-
-    return null;
+    // Частичное совпадение по ДВ
+    return _MatchResult(
+      level: AnalogMatchLevel.partial,
+      matchingIngredients: matchingKeys.toList(),
+    );
   }
 
   static double _parseRate(String? str) {
@@ -229,41 +257,51 @@ class AnalogService {
       // Если совпал хотя бы один элемент — это аналог
       final matchedCount = matched.length;
       
+      final unitsCompatible = RateUnitClassifier.areCompatible(target.rateUnit, p.rateUnit);
+
       // Пытаемся рассчитать норму по первому совпавшему элементу
       double? recommendedRate;
       double? rateMultiplier;
       String? matchedElement;
+      String? uncomparableReason;
 
-      for (var element in matched) {
-        // Находим концентрацию этого элемента в целевом препарате
-        final targetConc = target.ingredients
-            .firstWhere((i) => i.name.trim().toLowerCase() == element)
-            .concentration;
-        
-        // Находим концентрацию в кандидате
-        final candConcStr = candIngredients.firstWhere(
-          (ci) => (ci['substance'] ?? '').trim().toLowerCase() == element
-        )['qty'];
+      if (!unitsCompatible) {
+        uncomparableReason = 'Единицы нормы расхода не совместимы';
+      } else {
+        for (var element in matched) {
+          // Находим концентрацию этого элемента в целевом препарате
+          final targetConc = target.ingredients
+              .firstWhere((i) => i.name.trim().toLowerCase() == element)
+              .concentration;
+          
+          // Находим концентрацию в кандидате
+          final candConcStr = candIngredients.firstWhere(
+            (ci) => (ci['substance'] ?? '').trim().toLowerCase() == element
+          )['qty'];
 
-        final double? tConc = double.tryParse(targetConc.replaceAll(',', '.'));
-        final double? cConc = double.tryParse((candConcStr ?? '').replaceAll(',', '.'));
+          final double? tConc = double.tryParse(targetConc.replaceAll(',', '.'));
+          final double? cConc = double.tryParse((candConcStr ?? '').replaceAll(',', '.'));
 
-        if (tConc != null && cConc != null && cConc > 0) {
-          recommendedRate = (tConc * targetRate) / cConc;
-          rateMultiplier = recommendedRate / targetRate;
-          matchedElement = element;
-          break; // Достаточно одного элемента для расчёта
+          if (tConc != null && cConc != null && cConc > 0) {
+            recommendedRate = (tConc * targetRate) / cConc;
+            rateMultiplier = recommendedRate / targetRate;
+            matchedElement = element;
+            break; // Достаточно одного элемента для расчёта
+          }
         }
       }
 
       results.add(AnalogResult(
         product: p,
-        level: AnalogMatchLevel.partial, // Всегда partial, так как состав может не совпадать полностью
+        level: unitsCompatible 
+            ? AnalogMatchLevel.partial 
+            : AnalogMatchLevel.partialUncomparable,   // <-- различаем
         recommendedRate: recommendedRate,
         rateMultiplier: rateMultiplier,
         matchingIngredients: matched.toList(),
         targetRateUnit: target.rateUnit,
         matchedCount: matchedCount,
+        uncomparableReason: uncomparableReason,
       ));
     }
 
@@ -289,13 +327,47 @@ class _MatchResult {
   final double? recommendedRate;
   final double? rateMultiplier;
   final List<String> matchingIngredients;
+  final String? reason;
 
   _MatchResult({
     required this.level,
     this.recommendedRate,
     this.rateMultiplier,
     this.matchingIngredients = const [],
+    this.reason,
   });
+}
 
-  
+enum RateUnitCategory {
+  volumePerArea,     // л/га, мл/га
+  massPerArea,       // кг/га, г/га, мг/га
+  volumePerWeight,   // л/т, мл/т
+  massPerWeight,     // кг/т, г/т, мг/т
+  unknown,
+}
+
+class RateUnitClassifier {
+  static RateUnitCategory classify(String? unit) {
+    if (unit == null || unit.trim().isEmpty) return RateUnitCategory.unknown;
+    final u = unit.toLowerCase().replaceAll(' ', '');
+    final isVolume = u.startsWith('л') || u.startsWith('мл');
+    final isMass = u.startsWith('кг') || u.startsWith('г') || u.startsWith('мг');
+    if (u.contains('/га')) {
+      if (isVolume) return RateUnitCategory.volumePerArea;
+      if (isMass) return RateUnitCategory.massPerArea;
+    }
+    if (u.contains('/т')) {
+      if (isVolume) return RateUnitCategory.volumePerWeight;
+      if (isMass) return RateUnitCategory.massPerWeight;
+    }
+    return RateUnitCategory.unknown;
+  }
+
+  static bool areCompatible(String? a, String? b) {
+    final ca = classify(a);
+    final cb = classify(b);
+    return ca != RateUnitCategory.unknown
+        && cb != RateUnitCategory.unknown
+        && ca == cb;
+  }
 }

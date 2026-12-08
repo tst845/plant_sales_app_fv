@@ -36,13 +36,13 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
   List<String> _diseasesList = [];
 
   final List<String> _categories = [
-    'Гербициды', 'Инсектициды', 'Фунгициды', 'Протравители',
-    'Десиканты', 'Спецпрепараты', 'Родентициды', 'Фумиганты',
-    'Микроудобрения', 'Другое'
+    'Гербицид', 'Инсектицид', 'Фунгицид', 'Протравитель',
+    'Десикант', 'Спецпрепарат', 'Родентицид', 'Фумигант',
+    'Микроудобрение', 'Другое', 'Феромон', 'Регулятор роста растений'
   ];
 
   final List<String> _packageUnits = ['л', 'мл', 'кг', 'г', 'шт', 'м'];
-  final List<String> _rateUnits = ['л/га', 'кг/га', 'г/га', 'мл/га'];
+  final List<String> _rateUnits = ['л/га', 'кг/га', 'г/га', 'мл/га', 'л/т', 'кг/т',];
 
   @override
   void initState() {
@@ -69,7 +69,6 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     _rateValueCtrl = TextEditingController();
     if (p?.consumptionRate != null) {
       final rateStr = p!.consumptionRate!;
-      // Ищем, есть ли в конце единица
       for (var unit in _rateUnits) {
         if (rateStr.endsWith(unit)) {
           _rateUnit = unit;
@@ -80,6 +79,9 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
       if (_rateValueCtrl.text.isEmpty) {
         _rateValueCtrl.text = rateStr;
       }
+    } else if (p?.rateUnit != null && _rateUnits.contains(p!.rateUnit)) {
+      // Если нормы нет, но единица сохранена отдельно — берём её
+      _rateUnit = p.rateUnit!;
     }
 
     if (p?.category != null && _categories.contains(p!.category)) {
@@ -132,6 +134,7 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
           : _manufacturerCtrl.text.trim(),
       package: _packageValueCtrl.text.trim().isEmpty ? null : packageStr,
       consumptionRate: _rateValueCtrl.text.trim().isEmpty ? null : rateStr,
+      rateUnit: _rateValueCtrl.text.trim().isEmpty ? null : _rateUnit,  // <-- НОВОЕ
       price: _priceCtrl.text.trim().isEmpty
           ? null
           : double.tryParse(_priceCtrl.text.replaceAll(',', '.')),
@@ -144,27 +147,21 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     debugPrint('[_save] calling DB. isNew=${widget.product == null}');
 
     try {
-      if (widget.product == null) {
-        await DatabaseHelper.instance.insertProduct(product);
+      if (widget.product?.id == null) {
+        final newId = await DatabaseHelper.instance.insertProduct(product);
+        if (mounted) Navigator.pop(context, newId); // <-- Возвращаем ID
       } else {
         await DatabaseHelper.instance.updateProduct(product);
+        if (mounted) Navigator.pop(context, product.id); // <-- Возвращаем существующий ID
       }
-      debugPrint('[_save] DB ok');
-      if (mounted) Navigator.pop(context, true);
     } catch (e, st) {
-        AppLogger().e(
-          'Ошибка сохранения препарата "${product.name}" '
-          '(id: ${product.id}, isNew: ${widget.product == null})',
-          error: e,
-          stackTrace: st,
+      AppLogger().e('Ошибка сохранения препарата "${product.name}"', error: e, stackTrace: st);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка сохранения: $e')),
         );
-        debugPrint('[_save] ERROR: $e\n$st');
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Ошибка сохранения: $e')),
-          );
-        }
       }
+    }
 
   }
 
@@ -172,14 +169,15 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.product == null ? 'Новый препарат' : 'Редактирование'),
+        title: Text(widget.product?.id == null ? 'Новый препарат' : 'Редактирование'),
         actions: [
           IconButton(icon: const Icon(Icons.check), onPressed: _save),
         ],
       ),
-      body: SafeArea(
-        key: _formKey,
-        child: ListView(
+      body: Form( 
+        key: _formKey, 
+        child: SafeArea(
+          child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
             TextFormField(
@@ -295,6 +293,7 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
             ),
           ],
         ),
+      ),
       ),
     );
   }

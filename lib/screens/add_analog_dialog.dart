@@ -50,7 +50,7 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
 
   final List<String> _types = ['Гербицид', 'Инсектицид', 'Фунгицид', 'Протравитель', 'Десикант', 'Спецпрепарат', 'Родентицид', 'Фумигант', 'Микроудобрение', 'Другое'];
   final List<String> _ingredientUnits = ['г/л', 'г/кг', '%', 'мл/л'];
-  final List<String> _rateUnits = ['л/га', 'кг/га', 'л/т', 'кг/т'];
+  final List<String> _rateUnits = ['л/га', 'кг/га', 'г/га', 'мл/га', 'л/т', 'кг/т'];
 
   @override
   void initState() {
@@ -140,14 +140,13 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
         _ingredients.add(AnalogIngredient());
       }
 
-      if (p.consumptionRate != null) {
-        final match = RegExp(r'([\d.,-]+)\s*(л/га|кг/га|л/т|кг/т)').firstMatch(p.consumptionRate!);
+      if (p.consumptionRate != null && p.consumptionRate!.isNotEmpty) {
+        final match = RegExp(r'([\d.,-]+)').firstMatch(p.consumptionRate!);
         if (match != null) {
           _rateCtrl.text = match.group(1) ?? '';
-          _rateUnit = match.group(2) ?? 'л/га';
-        } else {
-           _rateCtrl.text = p.consumptionRate!;
         }
+        _rateUnit = p.rateUnit ?? 'л/га';
+        if (!_rateUnits.contains(_rateUnit)) _rateUnit = 'л/га';
       }
       
       _searchResults = [];

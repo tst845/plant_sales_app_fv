@@ -8,6 +8,7 @@ import '../models/product.dart';
 import '../models/import_state.dart';
 import '../services/import_service.dart';
 import '../database/database_helper.dart';
+import '../utils/data_normalizer.dart';
 
 class ImportWizardDialog extends StatefulWidget {
   final String? initialFilePath;
@@ -82,7 +83,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
   // === НАВИГАЦИЯ ===
   void _nextStep() {
     if (_currentStep == ImportStep.columns) {
-      _processSheets(); // Парсинг данных и поиск дублей
+      _processSheets(); 
       return;
     }
 
@@ -95,6 +96,13 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
           _currentStep = ImportStep.emptyCells;
           break;
         case ImportStep.emptyCells:
+          _currentStep = _state!.problematicTypes.isNotEmpty
+              ? ImportStep.types
+              : (_state!.duplicates.isNotEmpty && !_state!.duplicatesIgnored
+                  ? ImportStep.duplicates
+                  : ImportStep.mode);
+          break;
+        case ImportStep.types:
           _currentStep = _state!.duplicates.isNotEmpty && !_state!.duplicatesIgnored
               ? ImportStep.duplicates
               : ImportStep.mode;
@@ -103,7 +111,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
           _currentStep = ImportStep.mode;
           break;
         case ImportStep.mode:
-          _processImport(); // Финальное сохранение
+          _processImport();
           break;
         default:
           break;
@@ -120,13 +128,20 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
         case ImportStep.emptyCells:
           _currentStep = ImportStep.columns;
           break;
-        case ImportStep.duplicates:
+        case ImportStep.types:
           _currentStep = ImportStep.emptyCells;
+          break;
+        case ImportStep.duplicates:
+          _currentStep = _state!.problematicTypes.isNotEmpty
+              ? ImportStep.types
+              : ImportStep.emptyCells;
           break;
         case ImportStep.mode:
           _currentStep = _state!.duplicates.isNotEmpty && !_state!.duplicatesIgnored
               ? ImportStep.duplicates
-              : ImportStep.emptyCells;
+              : (_state!.problematicTypes.isNotEmpty
+                  ? ImportStep.types
+                  : ImportStep.emptyCells);
           break;
         default:
           break;
@@ -146,6 +161,14 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       }
       return true;
     }
+    if (_currentStep == ImportStep.types) {
+      for (var raw in _state!.problematicTypes) {
+        if (raw.isEmpty) {
+          final mapped = _state!.typeMappings[""] ?? "";
+          if (mapped.trim().isEmpty) return false;
+        }
+      }
+    }
     return true;
   }
 
@@ -159,6 +182,11 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
     try {
       _state!.parsedProducts.clear();
       _state!.sheetStats.clear();
+      _state!.duplicateVariantIndexes.clear(); 
+      _state!.duplicatePriorities.clear(); 
+      _state!.typeMappings.clear();     // <-- добавить
+      _state!.problematicTypes.clear(); // <-- добавить (для чистоты)
+      
       final Map<Product, String> productSourceSheet = {}; // Для поиска дублей
 
       for (var sheetName in _state!.selectedSheets) {
@@ -212,6 +240,16 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
         }
       }
       _state!.parsedProducts = finalProducts;
+
+      // Собираем проблемные типы
+      final Set<String> probTypes = {};
+      for (var p in _state!.parsedProducts) {
+        final norm = DataNormalizer.normalizeProductType(p.category);
+        if (norm == 'Другое') {
+          probTypes.add(p.category);
+        }
+      }
+      _state!.problematicTypes = probTypes.toList()..sort();
 
       setState(() {
         _isBusy = false;
@@ -322,6 +360,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       case ImportStep.duplicates: return 'Шаг 4: Дубликаты';
       case ImportStep.mode: return 'Шаг 5: Режим импорта';
       case ImportStep.report: return 'Импорт завершен';
+      case ImportStep.types: return 'Выберите характер действия';
     }
   }
 
@@ -333,6 +372,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       case ImportStep.duplicates: return _buildDuplicatesStep();
       case ImportStep.mode: return _buildModeStep();
       case ImportStep.report: return _buildReportStep();
+      case ImportStep.types: return _buildTypesStep();
     }
   }
 
@@ -526,7 +566,8 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       'price': 'Цена', 
       'description': 'Описание', 
       'cultures': 'Культуры', 
-      'diseases': 'Болезни'
+      'diseases': 'Болезни',
+      'unit': 'Единица измерения', 
     };
 
     return ListView(
@@ -647,34 +688,26 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text('Найдено дублей: ${_state!.duplicates.length}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-        const Text('Выберите, из какого листа брать приоритетные данные (остальные дополнят пустые поля).'),
+        Text(
+          _state!.duplicates.every((g) => g.variants.map((v) => v.sheetName).toSet().length == 1)
+              ? 'Все дубликаты находятся на одном листе. Выберите, какую запись сохранить (остальные дополнят пустые поля).'
+              : 'Выберите, из какого листа брать приоритетные данные (остальные дополнят пустые поля).',
+        ),
         const SizedBox(height: 10),
         Expanded(
           child: ListView.builder(
             itemCount: _state!.duplicates.take(10).length,
             itemBuilder: (context, index) {
               final group = _state!.duplicates[index];
+              final uniqueSheets = group.variants.map((v) => v.sheetName).toSet();
               return ExpansionTile(
                 title: Text(group.variants.first.product.name),
-                subtitle: Text('Встречается на ${group.variants.length} листах'),
-                children: group.variants.map((v) {
-                  return RadioListTile<String>(
-                    title: Text('Лист: ${v.sheetName}'),
-                    subtitle: Text('Цена: ${v.product.price ?? "нет"}'),
-                    value: v.sheetName,
-                    groupValue: _state!.duplicatePriorities[group.normalizedName],
-                    onChanged: (val) {
-                      setState(() {
-                        _state!.duplicatePriorities[group.normalizedName] = val!;
-                        // Пересчитываем слияние для этого дубля
-                        final merged = ImportService.mergeDuplicates(group, val);
-                        // Обновляем в общем списке
-                        final idx = _state!.parsedProducts.indexWhere((p) => p.name.trim().toLowerCase() == group.normalizedName);
-                        if (idx != -1) _state!.parsedProducts[idx] = merged;
-                      });
-                    },
-                  );
-                }).toList(),
+                subtitle: Text(
+                  uniqueSheets.length == 1
+                      ? 'Дубликат на листе «${group.variants.first.sheetName}» — выберите запись'
+                      : 'Встречается на ${group.variants.length} листах',
+                ),
+                children: _buildDuplicateChoices(group),
               );
             },
           ),
@@ -741,6 +774,75 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
     );
   }
 
+  Widget _buildTypesStep() {
+    if (_state!.problematicTypes.isEmpty) {
+      return const Center(child: Text('Нет проблем с типами'));
+    }
+
+    const standardTypes = [
+      'Гербицид', 'Инсектицид', 'Фунгицид', 'Протравитель', 
+      'Десикант', 'Спецпрепарат', 'Родентицид', 'Фумигант', 
+      'Микроудобрение', 'Феромон', 'Регулятор роста растений', 'Другое'
+    ];
+
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      children: [
+        const Text(
+          'Обнаружены пропущенные или неопознанные типы препаратов. Пожалуйста, укажите правильный тип для каждого.',
+          style: TextStyle(color: Colors.orange, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 16),
+        ..._state!.problematicTypes.map((rawType) {
+          final currentMapping = _state!.typeMappings[rawType] ?? rawType;
+          final isMissing = rawType.isEmpty;
+
+          return Card(
+            margin: const EdgeInsets.only(bottom: 16),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    isMissing ? 'Пропущено значение (пустая ячейка)' : 'Неопознанный тип: "$rawType"',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  TextFormField(
+                    key: ValueKey('type_${rawType}_$currentMapping'),
+                    initialValue: currentMapping,
+                    decoration: const InputDecoration(
+                      hintText: 'Введите или выберите тип...',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                    onChanged: (val) => _state!.typeMappings[rawType] = val.trim(),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: standardTypes.map((t) {
+                      return ActionChip(
+                        label: Text(t, style: const TextStyle(fontSize: 12)),
+                        onPressed: () {
+                          setState(() {
+                            _state!.typeMappings[rawType] = t;
+                          });
+                        },
+                      );
+                    }).toList(),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }),
+      ],
+    );
+  }
+
   // --- ШАГ 6: ОТЧЕТ ---
   Widget _buildReportStep() {
     final res = _state!.result!;
@@ -787,6 +889,77 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
     // Универсально для Android (/), iOS (/), Windows (\).
     final idx = path.lastIndexOf(RegExp(r'[/\\]'));
     return idx >= 0 ? path.substring(idx + 1) : path;
+  }
+
+
+    void _applyDuplicateChoice(DuplicateGroup group) {
+    final variantIdx = _state!.duplicateVariantIndexes[group.normalizedName];
+    final prioritySheet = _state!.duplicatePriorities[group.normalizedName];
+
+    final merged = ImportService.mergeDuplicates(
+      group,
+      prioritySheet,
+      variantIndex: variantIdx,
+    );
+
+    final idx = _state!.parsedProducts.indexWhere(
+      (p) => p.name.trim().toLowerCase() == group.normalizedName,
+    );
+    if (idx != -1) _state!.parsedProducts[idx] = merged;
+  }
+
+  List<Widget> _buildDuplicateChoices(DuplicateGroup group) {
+    final uniqueSheets = group.variants.map((v) => v.sheetName).toSet();
+
+    // ОДИН лист → «первая / последняя»
+    if (uniqueSheets.length == 1) {
+      final currentIdx = _state!.duplicateVariantIndexes[group.normalizedName] ?? 0;
+
+      return [
+        RadioListTile<int>(
+          title: const Text('Сохранить первую запись'),
+          subtitle: Text('Цена: ${group.variants.first.product.price ?? "нет"}'),
+          value: 0,
+          groupValue: currentIdx,
+          onChanged: (_) {
+            setState(() {
+              _state!.duplicateVariantIndexes[group.normalizedName] = 0;
+              _applyDuplicateChoice(group);
+            });
+          },
+        ),
+        RadioListTile<int>(
+          title: const Text('Сохранить последнюю запись'),
+          subtitle: Text('Цена: ${group.variants.last.product.price ?? "нет"}'),
+          value: group.variants.length - 1,
+          groupValue: currentIdx,
+          onChanged: (_) {
+            setState(() {
+              _state!.duplicateVariantIndexes[group.normalizedName] = group.variants.length - 1;
+              _applyDuplicateChoice(group);
+            });
+          },
+        ),
+      ];
+    }
+
+    // НЕСКОЛЬКО листов → существующая логика
+    return group.variants.map((v) {
+      return RadioListTile<String>(
+        title: Text('Лист: ${v.sheetName}'),
+        subtitle: Text('Цена: ${v.product.price ?? "нет"}'),
+        value: v.sheetName,
+        groupValue: _state!.duplicatePriorities[group.normalizedName],
+        onChanged: (val) {
+          setState(() {
+            _state!.duplicatePriorities[group.normalizedName] = val!;
+            // Сбрасываем индекс, чтобы он не перекрывал новый выбор листа
+            _state!.duplicateVariantIndexes.remove(group.normalizedName);
+            _applyDuplicateChoice(group);
+          });
+        },
+      );
+    }).toList();
   }
 
 }

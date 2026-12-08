@@ -14,6 +14,9 @@ import '../models/product.dart';
 import '../models/order.dart';
 import '../main.dart';
 import '../utils/app_logger.dart';
+import 'need_collector_screen.dart'; 
+import '../models/need_item.dart';
+import '../utils/data_normalizer.dart';
 
 class CatalogFilter {
   Set<String> categories = {};
@@ -52,8 +55,9 @@ class CatalogFilter {
       ).toList();
     }
 
-    if (categories.isNotEmpty) result = result.where((p) => categories.contains(p.category)).toList();
-    
+    if (categories.isNotEmpty) {
+      result = result.where((p) => categories.any((c) => DataNormalizer.typesEqual(c, p.category))).toList();
+    }
     if (cultures.isNotEmpty) {
       result = result.where((p) {
         // Больше не нужен split, просто проверяем пересечение множеств
@@ -468,6 +472,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
     if (confirm != true) return;
 
     try {
+      // ВЫЗЫВАЕМ НОВЫЙ МЕТОД ЗДЕСЬ
+      _unlinkFromActiveOrder(_selectedIds);
+
       await DatabaseHelper.instance.deleteProducts(_selectedIds.toList());
       
       if (mounted) {
@@ -476,7 +483,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
           _isSelectionConfirmed = false;
           _selectedIds.clear();
         });
-        DatabaseHelper.dbUpdateTrigger.value++; // Обновляем каталог
+        DatabaseHelper.dbUpdateTrigger.value++;
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Препараты успешно удалены'), backgroundColor: Colors.green),
         );
@@ -486,6 +493,38 @@ class _CatalogScreenState extends State<CatalogScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Ошибка удаления: $e')),
+        );
+      }
+    }
+  }
+
+    /// Отвязывает удаляемые препараты от активного заказа в памяти
+  void _unlinkFromActiveOrder(Set<int> idsToDelete) {
+    final activeOrder = OrderManager.instance.activeOrder.value;
+    if (activeOrder == null) return;
+
+    bool hasChanges = false;
+    final newItems = activeOrder.items.map((item) {
+      if (item.productId != null && idsToDelete.contains(item.productId)) {
+        hasChanges = true;
+        // Превращаем в текстовую позицию, сохраняя имя и цены
+        return item.copyWith(productId: null);
+      }
+      return item;
+    }).toList();
+
+    if (hasChanges) {
+      OrderManager.instance.updateItems(newItems);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              idsToDelete.length == 1 
+                ? 'Препарат отвязан от активного заказа и сохранён как текстовый'
+                : 'Удаленные препараты были отвязаны от активного заказа',
+            ), 
+            backgroundColor: Colors.orange,
+          ),
         );
       }
     }
@@ -709,18 +748,29 @@ class _CatalogScreenState extends State<CatalogScreen> {
   // --- Метод конвертации Product в OrderItem ---
   OrderItem _createOrderItem(Product p) {
     double rate = 1.0;
+    String unit = 'л';
+
     if (p.consumptionRate != null && p.consumptionRate!.isNotEmpty) {
       final match = RegExp(r'(\d+[.,]?\d*)').firstMatch(p.consumptionRate!);
-      if (match != null) rate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
+      if (match != null) {
+        rate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
+      }
+
+      final unitMatch = RegExp(
+        r'(л/га|кг/га|г/га|мл/га|л/т|кг/т)',
+        caseSensitive: false,
+      ).firstMatch(p.consumptionRate!);
+      if (unitMatch != null) {
+        unit = unitMatch.group(1)!.toLowerCase();
+      }
     }
 
-    String unit = 'л';
-    if (p.package != null && p.package!.isNotEmpty) {
+    // Fallback: если норма пустая или без единицы — берём из фасовки
+    if (unit == 'л' && p.package != null && p.package!.isNotEmpty) {
       final lower = p.package!.toLowerCase();
       if (lower.contains('кг')) unit = 'кг';
       else if (lower.contains('г')) unit = 'г';
       else if (lower.contains('мл')) unit = 'мл';
-      else if (lower.contains('л')) unit = 'л';
     }
 
     return OrderItem(
@@ -811,6 +861,19 @@ class _CatalogScreenState extends State<CatalogScreen> {
                   icon: const Icon(Icons.download, color: Colors.blue),
                   tooltip: 'Экспорт',
                   onPressed: _exportFilteredToExcel,
+                ),
+                IconButton(
+                  icon: const Icon(Icons.playlist_add, color: Colors.blue),
+                  tooltip: 'Массовое добавление в каталог',
+                  onPressed: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (context) => const NeedCollectorScreen(mode: MassInputMode.catalogAdd),
+                      ),
+                    );
+                    _loadData(); // Обновляем каталог после возврата
+                  },
                 ),
                 IconButton(
                   icon: const Icon(Icons.checklist, color: Colors.green),
@@ -1045,7 +1108,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                         builder: (context) => const ProductFormScreen(),  
                         ),
                     );
-                    if (res  == true) _loadData();
+                    if (res != null) _loadData(); // <-- БЫЛО: if (res == true)
                   },
                   backgroundColor: const Color.fromARGB(255, 157, 236, 93),
                   foregroundColor: Colors.white,
@@ -1063,7 +1126,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     );
   }
 
-    Widget _buildProductCard(Product product, List<CalcItem> calcItems) {
+  Widget _buildProductCard(Product product, List<CalcItem> calcItems) {
     String consumptionWithUnit = _formatConsumptionRate(product.consumptionRate, product.package);
 
     CalcItem? calcItem;
@@ -1249,8 +1312,14 @@ class _CatalogScreenState extends State<CatalogScreen> {
       },
       onDismissed: (direction) async {
         if (product.id != null) {
+          // 1. Отвязываем от активного заказа, если препарат там есть
+          _unlinkFromActiveOrder({product.id!});
+
+          // 2. Удаляем из базы данных
           await DatabaseHelper.instance.deleteProduct(product.id!);
-          _loadData();
+          
+          // 3. Обновляем каталог
+          if (mounted) _loadData();
         }
       },
       child: Card( 
@@ -1265,7 +1334,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                 context,
                 MaterialPageRoute(builder: (context) => ProductFormScreen(product: product)),
               ).then((result) {
-                if (result == true) _loadData();
+                if (result != null) _loadData(); // <-- БЫЛО: if (result == true)
               });
             }
           },

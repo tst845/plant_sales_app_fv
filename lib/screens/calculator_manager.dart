@@ -30,16 +30,19 @@ class CalcItem {
   });
 
   // Цена за гектар (базовая)
-  double get pricePerHa => basePrice * rate;
+  double get pricePerHa => double.parse((basePrice * rate).toStringAsFixed(3));
 
   // Требуемый объем (Площадь * Норма)
-  double get requiredVolume => area * rate;
+  double get requiredVolume => double.parse((area * rate).toStringAsFixed(3));
 
   // Итоговая стоимость (Объем * Цена со скидкой за 1 л/кг)
   double get totalCost {
     final price = finalPrice ?? basePrice;
-    return requiredVolume * price;
+    final copeck = (requiredVolume * price * 100).round();
+    return copeck / 100;
   }
+
+
 }
 
 class CalculatorManager {
@@ -55,14 +58,26 @@ class CalculatorManager {
 
     // Извлекаем норму
     double extractedRate = 1.0;
+    String unit = 'л'; // fallback
+
     if (product.consumptionRate != null && product.consumptionRate!.isNotEmpty) {
       final match = RegExp(r'(\d+[.,]?\d*)').firstMatch(product.consumptionRate!);
-      if (match != null) extractedRate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
+      if (match != null) {
+        extractedRate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
+      }
+
+      // Единица нормы — из consumptionRate
+      final unitMatch = RegExp(
+        r'(л/га|кг/га|г/га|мл/га|л/т|кг/т)',
+        caseSensitive: false,
+      ).firstMatch(product.consumptionRate!);
+      if (unitMatch != null) {
+        unit = unitMatch.group(1)!.toLowerCase();
+      }
     }
 
-    // Извлекаем единицу (л, кг, г, мл)
-    String unit = 'л';
-    if (product.package != null) {
+    // Fallback: если единица не найдена — берём из фасовки
+    if (unit == 'л' && product.package != null) {
       final lower = product.package!.toLowerCase();
       if (lower.contains('кг')) unit = 'кг';
       else if (lower.contains('г')) unit = 'г';
@@ -94,8 +109,8 @@ class CalculatorManager {
         name: o.productName,
         basePrice: base,
         packageUnit: o.packageUnit,
-        rate: o.rate,
-        area: o.area,
+        rate: double.parse(o.rate.toStringAsFixed(3)),
+        area: double.parse(o.area.toStringAsFixed(3)),
         percent: o.discountPercent,
         rub: hasDiscount ? (base - finalP!) : null,
         finalPrice: finalP,
@@ -151,9 +166,9 @@ class CalculatorManager {
     
     final list = items.value.map((e) {
       if (e.productId == productId) {
-        // Защита от деления на ноль, если норма ещё не введена
         if (e.rate > 0) {
-          e.area = v / e.rate;
+          // ОКРУГЛЯЕМ ПЛОЩАДЬ
+          e.area = double.parse((v / e.rate).toStringAsFixed(3));
         }
       }
       return e;

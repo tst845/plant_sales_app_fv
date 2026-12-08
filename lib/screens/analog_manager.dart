@@ -78,7 +78,7 @@ class AnalogManager {
   }
 }
 
-enum AnalogMatchLevel { full, recalculate, partial }
+enum AnalogMatchLevel { full, recalculate, partialUncomparable, partial }
 
 class AnalogResult {
   final Product product;
@@ -88,6 +88,7 @@ class AnalogResult {
   final List<String> matchingIngredients; // Для Level C
   final String targetRateUnit; // НОВОЕ: Единица измерения (л/га), чтобы правильно вывести в U
   final int matchedCount;
+  final String? uncomparableReason;
 
   AnalogResult({
     required this.product,
@@ -97,5 +98,6 @@ class AnalogResult {
     this.matchingIngredients = const [],
     this.targetRateUnit = 'л/га',
     this.matchedCount = 0,
+    this.uncomparableReason, 
   });
 }

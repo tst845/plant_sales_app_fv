@@ -2,7 +2,7 @@
 import 'package:flutter/foundation.dart';
 import 'product.dart';
 
-enum ImportStep { sheets, columns, emptyCells, duplicates, mode, report }
+enum ImportStep { sheets, columns, emptyCells, types, duplicates, mode, report }
 enum ImportMode { addOnly, updateOnly, updateAndAdd }
 
 enum CategorySource { column, separatorRows, fallbackOnly }
@@ -97,9 +97,14 @@ class ImportState extends ChangeNotifier {
   List<String> availableSheets;
   List<String> selectedSheets;
   Map<String, SheetConfig> configs;
+    // Шаг «Типы»
+  List<String> problematicTypes = [];
+  Map<String, String> typeMappings = {};
   
   bool ignoreEmptyCells = true;
-  
+  // Индекс варианта для дублей внутри одного листа (0 = первый, len-1 = последний).
+  // Если ключ есть — имеет приоритет над duplicatePriorities.
+  Map<String, int> duplicateVariantIndexes = {};
   // Приоритет для дублей: нормализованное имя -> имя листа
   Map<String, String> duplicatePriorities;
   List<DuplicateGroup> duplicates;

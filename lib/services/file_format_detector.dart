@@ -3,7 +3,7 @@ import 'package:excel/excel.dart';
 import 'package:flutter/foundation.dart';
 import 'dart:io';
 
-enum FileFormat { catalog, orders, unknown }
+enum FileFormat { catalog, orders, need, unknown }
 
 class FileFormatDetector {
   static Future<FileFormat> detectFormat(String filePath) async {
@@ -13,18 +13,9 @@ class FileFormatDetector {
 
       bool hasOrderSigns = false;
       bool hasCatalogSigns = false;
-      bool hasOrdersSheet = false;
-      bool hasItemsSheet = false;
+      bool hasNeedSigns = false;
 
       for (final table in excel.tables.keys) {
-        final lowerName = table.toLowerCase();
-        if (lowerName.contains('заказ') || lowerName.contains('order')) {
-          hasOrdersSheet = true;
-        }
-        if (lowerName.contains('позиц') || lowerName.contains('item')) {
-          hasItemsSheet = true;
-        }
-
         final sheet = excel.tables[table];
         if (sheet == null) continue;
 
@@ -32,33 +23,36 @@ class FileFormatDetector {
           final row = sheet.rows[i];
           if (row.isEmpty) continue;
 
-          final rowStr =
-              row.map((c) => c?.value?.toString().toLowerCase() ?? '').join(' ');
+          final rowStr = row.map((c) => c?.value?.toString().toLowerCase() ?? '').join(' ');
 
-          // --- СИЛЬНЫЕ признаки заказов ---
-          if (rowStr.contains('id заказа') ||
-              (rowStr.contains('клиент') && rowStr.contains('статус'))) {
+          // Явные маркеры заказов
+          if (rowStr.contains('id заказа') || (rowStr.contains('клиент') && rowStr.contains('статус'))) {
             hasOrderSigns = true;
           }
 
-          // --- Признаки каталога / прайс-листа (шире) ---
-          if (rowStr.contains('тип') ||
-              rowStr.contains('категор') ||
-              rowStr.contains('препарат') ||
-              rowStr.contains('название') ||
-              rowStr.contains('наименование') ||
-              rowStr.contains('состав') ||
-              rowStr.contains('действующ')) {
+          // Маркеры каталога
+          if (rowStr.contains('тип') || rowStr.contains('категор') || rowStr.contains('состав') || rowStr.contains('действующ')) {
             hasCatalogSigns = true;
+          }
+
+          // Маркеры потребности
+          if (rowStr.contains('потребность') || rowStr.contains('требуется') || 
+             (rowStr.contains('наименование') && (rowStr.contains('кол-во') || rowStr.contains('количество')))) {
+            hasNeedSigns = true;
           }
         }
       }
 
-      // Приоритет: заказы важнее каталога.
-      if (hasOrderSigns || (hasOrdersSheet && hasItemsSheet)) {
-        return FileFormat.orders;
-      }
+      // Приоритет: 
+      // 1. Явный бэкап заказов (id заказа)
+      // 2. Потребность (если нет признаков каталога)
+      // 3. Каталог
+      // 4. Потребность (если есть смешанные признаки)
+      if (hasOrderSigns) return FileFormat.orders;
+      if (hasNeedSigns && !hasCatalogSigns) return FileFormat.need;
       if (hasCatalogSigns) return FileFormat.catalog;
+      if (hasNeedSigns) return FileFormat.need;
+
       return FileFormat.unknown;
     } catch (e) {
       debugPrint('FileFormatDetector error: $e');

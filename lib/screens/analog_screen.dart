@@ -71,7 +71,8 @@ class _AnalogScreenState extends State<AnalogScreen> {
       
       Product productToAdd = p;
       if (_customRates.containsKey(id)) {
-        productToAdd = p.copyWith(consumptionRate: _customRates[id].toString());
+        final roundedRate = _customRates[id]!.toStringAsFixed(3).replaceAll('.', ',');
+        productToAdd = p.copyWith(consumptionRate: roundedRate);
       }
 
       if (CalculatorManager.instance.addProduct(productToAdd)) {
@@ -112,9 +113,13 @@ class _AnalogScreenState extends State<AnalogScreen> {
           finalRate = _customRates[id]!;
         } else if (p.consumptionRate != null) {
           final match = RegExp(r'(\d+[.,]?\d*)').firstMatch(p.consumptionRate!);
-          if (match != null) finalRate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
+          if (match != null) {
+            finalRate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
+          }
         }
-
+        // Округляем норму до 3 знаков (страховка, если из БД пришло "0.333333...")
+        finalRate = double.parse(finalRate.toStringAsFixed(3));
+        
         String unit = 'л';
         if (p.package != null && p.package!.toLowerCase().contains('кг')) unit = 'кг';
 
@@ -161,6 +166,11 @@ class _AnalogScreenState extends State<AnalogScreen> {
       case AnalogMatchLevel.partial:
         color = Colors.grey; icon = Icons.warning_amber_rounded; title = 'Частичное совпадение';
         break;
+      case AnalogMatchLevel.partialUncomparable:
+        color = Colors.grey;
+        icon = Icons.info_outline;
+        title = 'Совпадение по ДВ';
+        break;
     }
 
     return GestureDetector(
@@ -205,19 +215,48 @@ class _AnalogScreenState extends State<AnalogScreen> {
               const Divider(),
               Text(p.composition ?? 'Состав не указан', style: const TextStyle(fontSize: 13)),
               
-              // БЛОК ДЛЯ ПЕРЕСЧЁТА НОРМЫ (Пестициды)
+                          // 1. Совпадают ДВ (для partial и partialUncomparable)
+              if (res.level == AnalogMatchLevel.partial ||
+                  res.level == AnalogMatchLevel.partialUncomparable) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Совпадают ДВ: ${res.matchingIngredients.join(", ")}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Colors.green,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
+
+              // 2. Предупреждение о несовместимости (если есть)
+              if (res.uncomparableReason != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  '⚠ ${res.uncomparableReason}. Автоматический пересчёт нормы невозможен.',
+                  style: const TextStyle(fontSize: 12, color: Colors.orange),
+                ),
+              ],
+
+              // 3. Рекомендуемая норма для recalculate (пестициды)
               if (res.level == AnalogMatchLevel.recalculate && res.recommendedRate != null) ...[
                 const SizedBox(height: 10),
                 Container(
                   padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(color: Colors.orange.shade50, borderRadius: BorderRadius.circular(8)),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.shade50,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('📌 Рекомендуемая норма: ${res.recommendedRate!.toStringAsFixed(2).replaceAll('.', ',')} ${res.targetRateUnit}', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.orange)),
+                      Text(
+                        '📌 Рекомендуемая норма: ${res.recommendedRate!.toStringAsFixed(3).replaceAll('.', ',')} ${res.targetRateUnit}',
+                        style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.orange),
+                      ),
                       if (res.rateMultiplier != null && res.rateMultiplier! != 1.0)
                         Text(
-                          res.rateMultiplier! > 1 
+                          res.rateMultiplier! > 1
                               ? 'Увеличить в ${res.rateMultiplier!.toStringAsFixed(1)} раза'
                               : 'Уменьшить в ${(1 / res.rateMultiplier!).toStringAsFixed(1)} раза',
                           style: const TextStyle(fontSize: 12, color: Colors.orange),
@@ -227,38 +266,38 @@ class _AnalogScreenState extends State<AnalogScreen> {
                 ),
               ],
 
-              // НОВЫЙ БЛОК ДЛЯ ЧАСТИЧНОГО СОВПАДЕНИЯ (Микроудобрения)
-              if (res.level == AnalogMatchLevel.partial) ...[
-                const SizedBox(height: 10),
-                Text(
-                  'Совпадают ДВ: ${res.matchingIngredients.join(", ")}',
-                  style: const TextStyle(fontSize: 12, color: Colors.green, fontWeight: FontWeight.bold),
-                ),
-                // Если для этого частичного совпадения удалось рассчитать норму
-                if (res.recommendedRate != null) ...[
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(color: Colors.orange.shade50, borderRadius: BorderRadius.circular(8)),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '📌 Норма для сохранения дозы "${res.matchingIngredients.first}": ${res.recommendedRate!.toStringAsFixed(2).replaceAll('.', ',')} ${res.targetRateUnit}',
-                          style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.orange, fontSize: 13),
-                        ),
-                        if (res.rateMultiplier != null && res.rateMultiplier! != 1.0)
-                          Text(
-                            res.rateMultiplier! > 1 
-                                ? 'Увеличить в ${res.rateMultiplier!.toStringAsFixed(1)} раза'
-                                : 'Уменьшить в ${(1 / res.rateMultiplier!).toStringAsFixed(1)} раза',
-                            style: const TextStyle(fontSize: 12, color: Colors.orange),
-                          ),
-                      ],
-                    ),
+              // 4. Рекомендуемая норма для partial (микроудобрения)
+              if (res.level == AnalogMatchLevel.partial && res.recommendedRate != null) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.orange.shade50,
+                    borderRadius: BorderRadius.circular(8),
                   ),
-                ],
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '📌 Норма для сохранения дозы "${res.matchingIngredients.first}": ${res.recommendedRate!.toStringAsFixed(3).replaceAll('.', ',')} ${res.targetRateUnit}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: Colors.orange,
+                          fontSize: 13,
+                        ),
+                      ),
+                      if (res.rateMultiplier != null && res.rateMultiplier! != 1.0)
+                        Text(
+                          res.rateMultiplier! > 1
+                              ? 'Увеличить в ${res.rateMultiplier!.toStringAsFixed(1)} раза'
+                              : 'Уменьшить в ${(1 / res.rateMultiplier!).toStringAsFixed(1)} раза',
+                          style: const TextStyle(fontSize: 12, color: Colors.orange),
+                        ),
+                    ],
+                  ),
+                ),
               ],
+
             ],
           ),
         ),
