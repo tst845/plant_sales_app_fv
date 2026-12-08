@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import '../models/product.dart';
 import '../models/order.dart';
 import '../models/editable_dict_item.dart';
+import '../utils/data_normalizer.dart';
+
 
 class DatabaseHelper {
   DatabaseHelper._privateConstructor();
@@ -32,8 +34,9 @@ class DatabaseHelper {
     return openDatabase(
       dbPath,
       password: password,
-      version: 1,
+      version: 3, // <-- БЫЛО 1, СТАЛО 2
       onCreate: _onCreate,
+      onUpgrade: _onUpgrade, // <-- ДОБАВИТЬ ЭТО
       onConfigure: _onConfigure,
     );
   }
@@ -57,6 +60,7 @@ class DatabaseHelper {
         category_id INTEGER,
         manufacturer_id INTEGER,
         composition TEXT,
+        rate_unit TEXT, 
         description TEXT,
         package TEXT,
         consumption_rate TEXT,
@@ -114,6 +118,22 @@ class DatabaseHelper {
         FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE SET NULL
       )
     ''');
+
+    // НОВОЕ:
+    await db.execute('CREATE TABLE active_ingredients (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)');
+    await db.execute('''
+      CREATE TABLE product_active_ingredients(
+        product_id INTEGER,
+        active_ingredient_id INTEGER,
+        concentration REAL,
+        unit TEXT,
+        PRIMARY KEY (product_id, active_ingredient_id),
+        FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE CASCADE,
+        FOREIGN KEY (active_ingredient_id) REFERENCES active_ingredients (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute('CREATE INDEX idx_prod_ai_product ON product_active_ingredients(product_id)');
+    await db.execute('CREATE INDEX idx_prod_ai_ai ON product_active_ingredients(active_ingredient_id)');
   
     // Индексы для ускорения связей и поиска
     await db.execute('CREATE INDEX idx_products_category ON products(category_id)');
@@ -122,6 +142,43 @@ class DatabaseHelper {
     await db.execute('CREATE INDEX idx_order_items_product ON order_items(product_id)');
     await db.execute('CREATE INDEX idx_product_cultures_product ON product_cultures(product_id)');
     await db.execute('CREATE INDEX idx_product_diseases_product ON product_diseases(product_id)');
+    
+  }
+
+  Future _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      // Создаем таблицы для действующих веществ
+      await db.execute('CREATE TABLE IF NOT EXISTS active_ingredients (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)');
+      
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS product_active_ingredients(
+          product_id INTEGER,
+          active_ingredient_id INTEGER,
+          concentration REAL,
+          unit TEXT,
+          PRIMARY KEY (product_id, active_ingredient_id),
+          FOREIGN KEY (product_id) REFERENCES products (id) ON DELETE CASCADE,
+          FOREIGN KEY (active_ingredient_id) REFERENCES active_ingredients (id) ON DELETE CASCADE
+        )
+      ''');
+      
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_prod_ai_product ON product_active_ingredients(product_id)');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_prod_ai_ai ON product_active_ingredients(active_ingredient_id)');
+    }
+    if (oldVersion < 3) {
+      await db.execute('ALTER TABLE products ADD COLUMN rate_unit TEXT');
+      
+      // Backfill: парсим существующие consumption_rate и заполняем rate_unit
+      final rows = await db.query('products', columns: ['id', 'consumption_rate']);
+      for (var row in rows) {
+        final id = row['id'] as int;
+        final rate = row['consumption_rate'] as String?;
+        final unit = DataNormalizer.extractRateUnit(rate);
+        if (unit != null && unit.isNotEmpty) {
+          await db.update('products', {'rate_unit': unit}, where: 'id = ?', whereArgs: [id]);
+        }
+      }
+    }
   }
 
   // ВАЖНО: Используем DatabaseExecutor, чтобы принимать и Database, и Transaction
@@ -136,10 +193,30 @@ class DatabaseHelper {
     }
   }
 
+ // Метод для сохранения связей ДВ
+  Future<void> _saveProductActiveIngredients(DatabaseExecutor db, int productId, List<ProductActiveIngredient> ingredients) async {
+    // Если список пуст, НЕ удаляем старые связи (чтобы не стереть данные при обновлении цен)
+    if (ingredients.isEmpty) return;
+    
+    await db.delete('product_active_ingredients', where: 'product_id = ?', whereArgs: [productId]);
+
+    for (var ing in ingredients) {
+      if (ing.name.trim().isEmpty) continue;
+      int aiId = await _getOrCreateActiveIngredientId(db, ing.name);
+      await db.insert('product_active_ingredients', {
+        'product_id': productId,
+        'active_ingredient_id': aiId,
+        'concentration': ing.concentration,
+        'unit': ing.unit,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }
+  }
+
   Future<int> _insertSingleProduct(DatabaseExecutor db, Product product) async {
     int catId = await _getOrCreateId(db, 'categories', product.category);
     int manId = await _getOrCreateId(db, 'manufacturers', product.manufacturer);
-
+    final rateUnit = product.rateUnit ?? DataNormalizer.extractRateUnit(product.consumptionRate);
+    
     final Map<String, dynamic> productMap = {
       'name': product.name,
       'category_id': catId,
@@ -148,6 +225,7 @@ class DatabaseHelper {
       'description': product.description,
       'package': product.package,
       'consumption_rate': product.consumptionRate,
+      'rate_unit': (rateUnit != null && rateUnit.isNotEmpty) ? rateUnit : null,
       'price': product.price,
     };
 
@@ -162,12 +240,14 @@ class DatabaseHelper {
       int disId = await _getOrCreateId(db, 'diseases', disease);
       await db.insert('product_diseases', {'product_id': productId, 'disease_id': disId}, conflictAlgorithm: ConflictAlgorithm.ignore);
     }
+    await _saveProductActiveIngredients(db, productId, product.activeIngredients);
     return productId;
   }
 
   Future<int> _updateSingleProduct(DatabaseExecutor db, Product product) async {
     int catId = await _getOrCreateId(db, 'categories', product.category);
     int manId = await _getOrCreateId(db, 'manufacturers', product.manufacturer);
+    final rateUnit = product.rateUnit ?? DataNormalizer.extractRateUnit(product.consumptionRate);
 
     final Map<String, dynamic> productMap = {
       'name': product.name,
@@ -177,6 +257,7 @@ class DatabaseHelper {
       'description': product.description,
       'package': product.package,
       'consumption_rate': product.consumptionRate,
+      'rate_unit': (rateUnit != null && rateUnit.isNotEmpty) ? rateUnit : null,
       'price': product.price,
     };
 
@@ -193,12 +274,10 @@ class DatabaseHelper {
       int disId = await _getOrCreateId(db, 'diseases', disease);
       await db.insert('product_diseases', {'product_id': product.id, 'disease_id': disId}, conflictAlgorithm: ConflictAlgorithm.ignore);
     }
+    if (product.id != null) {
+      await _saveProductActiveIngredients(db, product.id!, product.activeIngredients);
+    }
     return res;
-  }
-
-  Future<int> insertProduct(Product product) async {
-    Database db = await database;
-    return await _insertSingleProduct(db, product);
   }
 
   Future<void> insertProducts(List<Product> products) async {
@@ -242,26 +321,56 @@ class DatabaseHelper {
       diseasesMap.putIfAbsent(pId, () => []).add(row['name'] as String);
     }
 
+       // После блока diseasesMap:
+    final aiData = await db.rawQuery('''
+      SELECT pai.product_id, pai.concentration, pai.unit, ai.name
+      FROM product_active_ingredients pai
+      JOIN active_ingredients ai ON pai.active_ingredient_id = ai.id
+    ''');
+    final Map<int, List<ProductActiveIngredient>> aiMap = {};
+    for (var row in aiData) {
+      final pId = row['product_id'] as int;
+      aiMap.putIfAbsent(pId, () => []).add(ProductActiveIngredient(
+        name: row['name'] as String,
+        concentration: (row['concentration'] as num?)?.toDouble(),
+        unit: row['unit'] as String? ?? '',
+      ));
+    }
+
     List<Product> products = [];
     for (var map in productMaps) {
       int productId = map['id'] as int;
       products.add(Product.fromMap(
-        map, 
-        cultures: culturesMap[productId] ?? [], 
-        diseases: diseasesMap[productId] ?? []
+        map,
+        cultures: culturesMap[productId] ?? [],
+        diseases: diseasesMap[productId] ?? [],
+        activeIngredients: aiMap[productId] ?? [], // <-- добавить
       ));
     }
-    return products;
-  }
 
-  Future<int> updateProduct(Product product) async {
-    Database db = await database;
-    return await _updateSingleProduct(db, product);
+
+    return products;
   }
 
   Future<int> deleteProduct(int id) async {
     Database db = await database;
     return await db.delete('products', where: 'id = ?', whereArgs: [id]);
+  }
+
+    /// Удаляет список препаратов по их ID.
+  /// Благодаря ON DELETE CASCADE, связи с культурами/болезнями удалятся автоматически,
+  /// а в заказах (order_items) product_id станет NULL (история сохранится).
+  Future<void> deleteProducts(List<int> ids) async {
+    if (ids.isEmpty) return;
+    Database db = await database;
+    
+    // Формируем запрос вида: DELETE FROM products WHERE id IN (?, ?, ?)
+    final placeholders = List.filled(ids.length, '?').join(',');
+    await db.delete(
+      'products',
+      where: 'id IN ($placeholders)',
+      whereArgs: ids,
+    );
   }
 
   Future<void> deleteAllProducts() async {
@@ -279,7 +388,8 @@ class DatabaseHelper {
   Future<Set<String>> getExistingProductNames() async {
     final db = await database;
     final rows = await db.query('products', columns: ['name']);
-    return rows.map((r) => (r['name'] as String).trim().toLowerCase()).toSet();
+    // Добавлено .replaceAll(RegExp(r'\s+'), ' ') для борьбы с двойными пробелами
+    return rows.map((r) => (r['name'] as String).trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase()).toSet();
   }
 
   Future<void> updateProducts(List<Product> products) async {
@@ -373,6 +483,10 @@ class DatabaseHelper {
   Future<int> insertOrder(Order order) async {
     Database db = await database;
     return await db.transaction((txn) async {
+      // 1. Получаем актуальный список ID
+      final existingProducts = await txn.query('products', columns: ['id']);
+      final validProductIds = existingProducts.map((row) => row['id'] as int).toSet();
+
       final orderId = await txn.insert('orders', {
         'client_name': order.clientName,
         'order_date': order.orderDate.toIso8601String(),
@@ -382,9 +496,15 @@ class DatabaseHelper {
       });
       
       for (var item in order.items) {
+        int? validProductId = item.productId;
+        // 2. Проверяем, существует ли он
+        if (validProductId != null && !validProductIds.contains(validProductId)) {
+          validProductId = null; // Превращаем в текст
+        }
+
         await txn.insert('order_items', {
           'order_id': orderId,
-          'product_id': item.productId,
+          'product_id': validProductId,
           'product_name': item.productName,
           'base_price': item.basePrice,
           'discount_percent': item.discountPercent,
@@ -407,6 +527,40 @@ class DatabaseHelper {
     }
   }
 
+  Future<void> _executeInsertOrderWithId(DatabaseExecutor db, Order order) async {
+    await db.insert('orders', {
+      'id': order.id,
+      'client_name': order.clientName,
+      'order_date': order.orderDate.toIso8601String(),
+      'status': order.status,
+      'notes': order.notes,
+      'total_amount': order.totalAmount,
+    });
+
+    // ОПТИМИЗАЦИЯ: получаем все существующие ID препаратов ОДИН раз
+    final existingProducts = await db.query('products', columns: ['id']);
+    final validProductIds = existingProducts.map((row) => row['id'] as int).toSet();
+    
+    for (var item in order.items) {
+      // Проверяем наличие в уже загруженном Set
+      int? validProductId = item.productId;
+      if (validProductId != null && !validProductIds.contains(validProductId)) {
+        validProductId = null; // Если препарата нет, сохраняем как текстовую позицию
+      }
+
+      await db.insert('order_items', {
+        'order_id': order.id,
+        'product_id': validProductId,
+        'product_name': item.productName,
+        'base_price': item.basePrice,
+        'discount_percent': item.discountPercent,
+        'rate': item.rate,
+        'area': item.area,
+        'package_unit': item.packageUnit,
+      });
+    }
+  }
+
   Future<void> _executeUpdateOrder(DatabaseExecutor db, Order order) async {
     await db.update('orders', {
       'client_name': order.clientName,
@@ -417,10 +571,20 @@ class DatabaseHelper {
     }, where: 'id = ?', whereArgs: [order.id]);
 
     await db.delete('order_items', where: 'order_id = ?', whereArgs: [order.id]);
+
+    // ОПТИМИЗАЦИЯ: получаем все существующие ID препаратов ОДИН раз
+    final existingProducts = await db.query('products', columns: ['id']);
+    final validProductIds = existingProducts.map((row) => row['id'] as int).toSet();
+
     for (var item in order.items) {
+      int? validProductId = item.productId;
+      if (validProductId != null && !validProductIds.contains(validProductId)) {
+        validProductId = null;
+      }
+
       await db.insert('order_items', {
         'order_id': order.id,
-        'product_id': item.productId,
+        'product_id': validProductId,
         'product_name': item.productName,
         'base_price': item.basePrice,
         'discount_percent': item.discountPercent,
@@ -493,30 +657,7 @@ class DatabaseHelper {
     }
   }
 
-  Future<void> _executeInsertOrderWithId(DatabaseExecutor db, Order order) async {
-    await db.insert('orders', {
-      'id': order.id,
-      'client_name': order.clientName,
-      'order_date': order.orderDate.toIso8601String(),
-      'status': order.status,
-      'notes': order.notes,
-      'total_amount': order.totalAmount,
-    });
-    
-    for (var item in order.items) {
-      await db.insert('order_items', {
-        'order_id': order.id,
-        'product_id': item.productId,
-        'product_name': item.productName,
-        'base_price': item.basePrice,
-        'discount_percent': item.discountPercent,
-        'rate': item.rate,
-        'area': item.area,
-        'package_unit': item.packageUnit,
-      });
-    }
-  }
-
+  
   Future<Map<int, Product>> getProductsIdMap() async {
     final products = await getAllProducts();
     return {for (var p in products) p.id!: p};
@@ -547,11 +688,14 @@ class DatabaseHelper {
   Future<void> clearProductsOnly() async {
     Database db = await database;
     await db.transaction((txn) async {
+      await txn.delete('product_active_ingredients'); // <-- Очищаем связи ДВ
       await txn.delete('products'); 
       await txn.delete('categories', where: 'id NOT IN (SELECT DISTINCT category_id FROM products WHERE category_id IS NOT NULL)');
       await txn.delete('manufacturers', where: 'id NOT IN (SELECT DISTINCT manufacturer_id FROM products WHERE manufacturer_id IS NOT NULL)');
       await txn.delete('cultures', where: 'id NOT IN (SELECT DISTINCT culture_id FROM product_cultures)');
       await txn.delete('diseases', where: 'id NOT IN (SELECT DISTINCT disease_id FROM product_diseases)');
+      // Очищаем сами ДВ, которые больше нигде не используются
+      await txn.delete('active_ingredients', where: 'id NOT IN (SELECT DISTINCT active_ingredient_id FROM product_active_ingredients)');
     });
   }
 
@@ -562,11 +706,13 @@ class DatabaseHelper {
       await txn.delete('orders');
       await txn.delete('product_cultures');
       await txn.delete('product_diseases');
+      await txn.delete('product_active_ingredients'); // <-- НОВОЕ
       await txn.delete('products');
       await txn.delete('categories');
       await txn.delete('manufacturers');
       await txn.delete('cultures');
       await txn.delete('diseases');
+      await txn.delete('active_ingredients'); // <-- НОВОЕ
       await txn.delete('sqlite_sequence'); 
     });
   }
@@ -592,9 +738,9 @@ class DatabaseHelper {
       cultures: ['Пшеница', 'Ячмень'],
       diseases: ['Ржавчина', 'Септориоз'],
     );
+    // 1. Вставляем препарат и сохраняем его реальный ID
+    final productId = await insertProduct(sampleProduct);
     
-    await insertProduct(sampleProduct);
-
     Order sampleOrder = Order(
       id: 1,
       clientName: 'Иван Иванов (Пример)',
@@ -603,7 +749,7 @@ class DatabaseHelper {
       notes: 'Этот заказ создан автоматически для демонстрации.',
       items: [
         OrderItem(
-          productId: 1,
+          productId: productId,
           productName: 'Абакус Ультра, СЭ',
           basePrice: 3081.72,
           discountPercent: 5.0,
@@ -613,10 +759,49 @@ class DatabaseHelper {
         )
       ]
     );
-    
+    // 2. Теперь заказ вставляется корректно
     await insertOrderWithId(sampleOrder);
   }
 
+  Future<int> insertProduct(Product product) async {
+    final db = await database;
+    return await _insertSingleProduct(db, product);
+  }
+
+  Future<int> insertProductWithExecutor(
+    Product product,
+    DatabaseExecutor executor,
+  ) async {
+    return await _insertSingleProduct(executor, product);
+  }
+
+  Future<int> updateProduct(Product product) async {
+    final db = await database;
+    return await _updateSingleProduct(db, product);
+  }
+
+  Future<int> updateProductWithExecutor(
+    Product product,
+    DatabaseExecutor executor,
+  ) async {
+    return await _updateSingleProduct(executor, product);
+  }
+
+  Future<List<String>> getUniqueActiveIngredients() async {
+    final db = await database;
+    final rows = await db.query('active_ingredients', orderBy: 'name');
+    return rows.map((r) => r['name'] as String).toList();
+  }
+
+  Future<int> _getOrCreateActiveIngredientId(DatabaseExecutor db, String name) async {
+    final cleanName = name.trim();
+    final res = await db.query('active_ingredients', columns: ['id'], where: 'name = ?', whereArgs: [cleanName]);
+    if (res.isNotEmpty) {
+      return res.first['id'] as int;
+    } else {
+      return await db.insert('active_ingredients', {'name': cleanName});
+    }
+  }
     // ==========================================
   // УПРАВЛЕНИЕ СЛОВАРЯМИ
   // ==========================================
@@ -636,6 +821,9 @@ class DatabaseHelper {
     } else if (dictType == 'diseases') {
       final res = await db.rawQuery('SELECT COUNT(*) as cnt FROM product_diseases WHERE disease_id = ?', [id]);
       count = res.first['cnt'] as int;
+    } else if (dictType == 'active_ingredients') { // <-- НОВОЕ
+      final res = await db.rawQuery('SELECT COUNT(*) as cnt FROM product_active_ingredients WHERE active_ingredient_id = ?', [id]);
+      count = res.first['cnt'] as int;
     }
     return count;
   }
@@ -644,33 +832,37 @@ class DatabaseHelper {
   /// Возвращает список ошибок (если были).
   Future<List<String>> saveDictChanges(
     String dictType,
-    List<EditableDictItem> items, // Измененные и удаленные элементы
+    List<EditableDictItem> items,
   ) async {
     Database db = await database;
     List<String> errors = [];
 
     await db.transaction((txn) async {
       for (var item in items) {
-        if (item.id == null) continue; // Новые записи мы пока не создаем
+        if (item.id == null) continue;
 
         // 1. УДАЛЕНИЕ
         if (item.isDeleted) {
           if (dictType == 'categories') {
-            // Для категорий сначала отвязываем препараты (иначе FOREIGN KEY не даст удалить)
             await txn.update('products', {'category_id': null}, where: 'category_id = ?', whereArgs: [item.id]);
             await txn.delete('categories', where: 'id = ?', whereArgs: [item.id]);
           } else if (dictType == 'cultures') {
-            // Для культур работает ON DELETE CASCADE
             await txn.delete('cultures', where: 'id = ?', whereArgs: [item.id]);
           } else if (dictType == 'diseases') {
             await txn.delete('diseases', where: 'id = ?', whereArgs: [item.id]);
+          } else if (dictType == 'active_ingredients') { // <-- НОВОЕ
+            await txn.delete('active_ingredients', where: 'id = ?', whereArgs: [item.id]);
           }
         }
         // 2. ПЕРЕИМЕНОВАНИЕ / СЛИЯНИЕ
         else if (item.isModified) {
-          final newName = item.newName.trim();
+          // Нормализуем новое имя, если это словарь категорий
+          String newName = item.newName.trim();
+          if (dictType == 'categories') {
+            newName = DataNormalizer.normalizeProductType(newName);
+            if (newName.isEmpty) newName = item.newName.trim();
+          }
           
-          // Ищем, нет ли уже записи с таким именем (Слияние)
           final existing = await txn.query(dictType, columns: ['id'], where: 'name = ?', whereArgs: [newName]);
           
           if (existing.isNotEmpty) {
@@ -678,16 +870,18 @@ class DatabaseHelper {
             final targetId = existing.first['id'] as int;
             
             if (dictType == 'categories') {
-              // Перепривязываем препараты
               await txn.update('products', {'category_id': targetId}, where: 'category_id = ?', whereArgs: [item.id]);
               await txn.delete('categories', where: 'id = ?', whereArgs: [item.id]);
             } else if (dictType == 'cultures') {
-              // Перепривязываем связи (OR IGNORE защитит от дублей связи)
               await txn.rawUpdate('UPDATE OR IGNORE product_cultures SET culture_id = ? WHERE culture_id = ?', [targetId, item.id]);
               await txn.delete('cultures', where: 'id = ?', whereArgs: [item.id]);
             } else if (dictType == 'diseases') {
               await txn.rawUpdate('UPDATE OR IGNORE product_diseases SET disease_id = ? WHERE disease_id = ?', [targetId, item.id]);
               await txn.delete('diseases', where: 'id = ?', whereArgs: [item.id]);
+            } else if (dictType == 'active_ingredients') { // <-- НОВОЕ
+              // Перепривязываем связи (OR IGNORE защитит от дублей, если у препарата уже есть это вещество)
+              await txn.rawUpdate('UPDATE OR IGNORE product_active_ingredients SET active_ingredient_id = ? WHERE active_ingredient_id = ?', [targetId, item.id]);
+              await txn.delete('active_ingredients', where: 'id = ?', whereArgs: [item.id]);
             }
           } else {
             // ПРОСТОЕ ПЕРЕИМЕНОВАНИЕ
@@ -700,4 +894,107 @@ class DatabaseHelper {
     return errors;
   }
 
+  // ==========================================
+  // МЕТОДЫ ДЛЯ РАБОТЫ С НЕПРИВЯЗАННЫМИ ПРЕПАРАТАМИ
+  // ==========================================
+
+  /// 2. Возвращает общее количество позиций в заказах, не привязанных к каталогу.
+  /// Нужно для отображения красного бейджа на "Сигнальной кнопке".
+  Future<int> getUnlinkedCount() async {
+    final db = await database;
+    final res = await db.rawQuery('SELECT COUNT(*) as cnt FROM order_items WHERE product_id IS NULL');
+    return res.first['cnt'] as int;
+  }
+
+  /// 3. Перепривязывает позиции в заказах к новому ID препарата.
+  /// Ищет по старому названию (которое было до редактирования) и обновляет ID.
+  /// Если [newName] передан, обновляет и текстовое название в заказе.
+  Future<void> relinkOrderItems(String oldName, int newProductId, {String? newName}) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final Map<String, dynamic> updateData = {'product_id': newProductId};
+      if (newName != null && newName.trim().isNotEmpty) {
+        updateData['product_name'] = newName;
+      }
+      
+      await txn.update(
+        'order_items', 
+        updateData, 
+        where: 'product_name = ? AND product_id IS NULL', 
+        whereArgs: [oldName]
+      );
+    });
+  }
+
+  /// 4. Массовое добавление новых препаратов в каталог.
+  /// Использует существующий метод _insertSingleProduct в рамках одной транзакции.
+  Future<void> insertProductsBatch(List<Product> products) async {
+    if (products.isEmpty) return;
+    Database db = await database;
+    await db.transaction((txn) async {
+      for (var product in products) {
+        await _insertSingleProduct(txn, product);
+      }
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> getUnattachedProductsWithOrders() async {
+    final db = await database;
+    // Получаем названия непривязанных препаратов и список заказов (через GROUP_CONCAT)
+    final rows = await db.rawQuery('''
+      SELECT oi.product_name, 
+             GROUP_CONCAT(o.client_name, '||') as clients
+      FROM order_items oi
+      JOIN orders o ON oi.order_id = o.id
+      WHERE oi.product_id IS NULL
+      GROUP BY oi.product_name
+    ''');
+    return rows;
+  }
+
+  Future<List<Map<String, dynamic>>> getUnlinkedProductsWithDetails() async {
+    final db = await database;
+    return await db.rawQuery('''
+      SELECT 
+        oi.product_name,
+        MAX(oi.base_price) as max_price,
+        COUNT(DISTINCT oi.order_id) as order_count
+      FROM order_items oi
+      WHERE oi.product_id IS NULL AND oi.base_price > 0
+      GROUP BY oi.product_name
+    ''');
+  }
+
+  /// Возвращает список клиентов, в чьих заказах есть позиция с указанным
+  /// названием и ещё не привязанным product_id.
+  /// Вызывать ДО relinkOrderItems (пока product_id IS NULL).
+  Future<List<String>> getOrdersByProductName(String productName) async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT DISTINCT o.client_name 
+      FROM order_items oi
+      JOIN orders o ON oi.order_id = o.id
+      WHERE oi.product_name = ? AND oi.product_id IS NULL
+    ''', [productName]);
+    return rows.map((r) => r['client_name'] as String).toList();
 }
+
+/// Возвращает карту «имя препарата → список клиентов», одним запросом.
+Future<Map<String, List<String>>> getAllUnlinkedOrdersByProduct() async {
+  final db = await database;
+  final rows = await db.rawQuery('''
+    SELECT oi.product_name, o.client_name
+    FROM order_items oi
+    JOIN orders o ON oi.order_id = o.id
+    WHERE oi.product_id IS NULL
+  ''');
+  final result = <String, List<String>>{};
+  for (var r in rows) {
+    final name = r['product_name'] as String;
+    result.putIfAbsent(name, () => []).add(r['client_name'] as String);
+  }
+  return result;
+}
+
+
+}// class DatabaseHelper

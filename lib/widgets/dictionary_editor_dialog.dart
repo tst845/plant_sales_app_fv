@@ -20,18 +20,21 @@ class _DictionaryEditorDialogState extends State<DictionaryEditorDialog> {
     'categories': [],
     'cultures': [],
     'diseases': [],
+    'active_ingredients': [],
   };
 
   String _getTableName(int tab) {
     if (tab == 0) return 'categories';
     if (tab == 1) return 'cultures';
-    return 'diseases';
+    if (tab == 2) return 'diseases';
+    return 'active_ingredients'; // <-- НОВОЕ
   }
 
   String _getTabTitle(int tab) {
     if (tab == 0) return 'Типы препаратов';
     if (tab == 1) return 'Культуры';
-    return 'Болезни';
+    if (tab == 2) return 'Болезни';
+    return 'Действующие вещества'; // <-- НОВОЕ
   }
 
   @override
@@ -44,7 +47,7 @@ class _DictionaryEditorDialogState extends State<DictionaryEditorDialog> {
     setState(() => _isLoading = true);
     final db = await DatabaseHelper.instance.database;
 
-    for (var table in ['categories', 'cultures', 'diseases']) {
+    for (var table in ['categories', 'cultures', 'diseases', 'active_ingredients']) {
       final rows = await db.query(table, orderBy: 'name ASC');
       _data[table] = rows.map((r) => EditableDictItem(
         id: r['id'] as int,
@@ -171,25 +174,22 @@ class _DictionaryEditorDialogState extends State<DictionaryEditorDialog> {
     // 3. Сохранение в БД
     try {
       await dbHelper.saveDictChanges(table, changedItems);
-      
-      // 4. Обновляем локальные данные после успеха
-      setState(() {
-        for (var item in changedItems) {
-          item.reset();
-        }
-        // Если были слияния, нужно перезагрузить данные, так как структура изменилась
-        if (mergesCount > 0 || deletesCount > 0) {
-          _loadData(); 
-        }
-      });
-      
+
+      // ВСЕГДА перечитываем из БД — originalName в EditableDictItem
+      // не обновляется при переименовании, а при merge/delete меняются id.
+      await _loadData();
+
       if (mounted) {
-        DatabaseHelper.dbUpdateTrigger.value++; // Обновляем каталог
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Изменения сохранены'), backgroundColor: Colors.green));
+        DatabaseHelper.dbUpdateTrigger.value++;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Изменения сохранены'), backgroundColor: Colors.green),
+        );
       }
       return true;
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка: $e')));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка: $e')));
+      }
       return false;
     }
   }
@@ -250,14 +250,19 @@ class _DictionaryEditorDialogState extends State<DictionaryEditorDialog> {
             children: [
               // --- ВЕРХНЕЕ МЕНЮ (ВКЛАДКИ) ---
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    _buildTabButton(0, 'Типы'),
-                    _buildTabButton(1, 'Культуры'),
-                    _buildTabButton(2, 'Болезни'),
-                  ],
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      const SizedBox(width: 8),
+                      _buildTabButton(0, 'Типы'),
+                      _buildTabButton(1, 'Культуры'),
+                      _buildTabButton(2, 'Болезни'),
+                      _buildTabButton(3, 'Действующие вещества'), // <-- НОВОЕ
+                      const SizedBox(width: 8),
+                    ],
+                  ),
                 ),
               ),
               const Divider(height: 1),
@@ -273,6 +278,7 @@ class _DictionaryEditorDialogState extends State<DictionaryEditorDialog> {
                             itemBuilder: (context, index) {
                               final item = items[index];
                               return _DictionaryItemTile(
+                                key: ValueKey('dict_${table}_${item.id}'),
                                 item: item,
                                 onChanged: () => setState(() {}),
                               );
@@ -307,21 +313,20 @@ class _DictionaryEditorDialogState extends State<DictionaryEditorDialog> {
 
   Widget _buildTabButton(int index, String title) {
     final isSelected = _currentTab == index;
-    return Expanded(
-      child: GestureDetector(
-        onTap: () => _onTabSelected(index),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          decoration: BoxDecoration(
-            border: Border(bottom: BorderSide(color: isSelected ? Colors.green : Colors.transparent, width: 3)),
-          ),
-          child: Text(
-            title,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-              color: isSelected ? Colors.green : Colors.grey.shade700,
-            ),
+    return GestureDetector(
+      onTap: () => _onTabSelected(index),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        margin: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          border: Border(bottom: BorderSide(color: isSelected ? Colors.green : Colors.transparent, width: 3)),
+        ),
+        child: Text(
+          title,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+            color: isSelected ? Colors.green : Colors.grey.shade700,
           ),
         ),
       ),
@@ -354,6 +359,16 @@ class _DictionaryItemTileState extends State<_DictionaryItemTile> {
   void dispose() {
     _ctrl.dispose();
     super.dispose();
+  }
+  
+  @override
+  void didUpdateWidget(covariant _DictionaryItemTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.id != widget.item.id ||
+        oldWidget.item.originalName != widget.item.originalName) {
+      _ctrl.text = widget.item.newName;
+      _isEditing = false;
+    }
   }
 
   void _saveEdit() {

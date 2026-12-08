@@ -23,9 +23,17 @@ class OrderItem {
     this.packageUnit = 'ед.', // Оставляем
   });
 
-  double get discountedPrice => basePrice * (1 - discountPercent / 100);
-  double get requiredVolume => area * rate;
-  double get totalPrice => discountedPrice * requiredVolume;
+  double get discountedPrice {
+    final copeck = (basePrice * 100 * (1 - discountPercent / 100)).round();
+    return copeck / 100;
+  }
+
+  double get requiredVolume => double.parse((area * rate).toStringAsFixed(3));
+  
+  double get totalPrice {
+    final copeck = (discountedPrice * requiredVolume * 100).round();
+    return copeck / 100;
+  }
 
   factory OrderItem.fromMap(Map<String, dynamic> map) {
     return OrderItem(

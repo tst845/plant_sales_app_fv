@@ -1,64 +1,61 @@
 // lib/services/file_format_detector.dart
 import 'package:excel/excel.dart';
+import 'package:flutter/foundation.dart';
 import 'dart:io';
 
-enum FileFormat { catalog, orders, unknown }
+enum FileFormat { catalog, orders, need, unknown }
 
 class FileFormatDetector {
-  /// Определяет формат файла по его заголовкам.
-  /// Возвращает FileFormat.catalog, FileFormat.orders или FileFormat.unknown.
   static Future<FileFormat> detectFormat(String filePath) async {
     try {
       final bytes = await File(filePath).readAsBytes();
       final excel = Excel.decodeBytes(bytes);
-      
-      bool hasCatalogSigns = false;
-      bool hasOrderSigns = false;
 
-      // Проходим по всем листам в файле
-      for (var table in excel.tables.keys) {
+      bool hasOrderSigns = false;
+      bool hasCatalogSigns = false;
+      bool hasNeedSigns = false;
+
+      for (final table in excel.tables.keys) {
         final sheet = excel.tables[table];
         if (sheet == null) continue;
 
-        // Проверяем первые 20 строк каждого листа
         for (int i = 0; i < sheet.rows.length && i < 20; i++) {
           final row = sheet.rows[i];
           if (row.isEmpty) continue;
-          
-          final rowStr = row
-              .map((c) => c?.value?.toString().toLowerCase() ?? '')
-              .join(' ');
 
-          // Ищем признаки каталога препаратов
-          if (rowStr.contains('препарат') || 
-              rowStr.contains('наименование') || 
-              rowStr.contains('название') ||
-              rowStr.contains('состав')) {
+          final rowStr = row.map((c) => c?.value?.toString().toLowerCase() ?? '').join(' ');
+
+          // Явные маркеры заказов
+          if (rowStr.contains('id заказа') || (rowStr.contains('клиент') && rowStr.contains('статус'))) {
+            hasOrderSigns = true;
+          }
+
+          // Маркеры каталога
+          if (rowStr.contains('тип') || rowStr.contains('категор') || rowStr.contains('состав') || rowStr.contains('действующ')) {
             hasCatalogSigns = true;
           }
 
-          // Ищем признаки выгрузки заказов
-          if (rowStr.contains('id заказа') || 
-              (rowStr.contains('клиент') && rowStr.contains('дата'))) {
-            hasOrderSigns = true;
+          // Маркеры потребности
+          if (rowStr.contains('потребность') || rowStr.contains('требуется') || 
+             (rowStr.contains('наименование') && (rowStr.contains('кол-во') || rowStr.contains('количество')))) {
+            hasNeedSigns = true;
           }
         }
       }
 
-      // Принимаем решение на основе найденных признаков
-      if (hasCatalogSigns && hasOrderSigns) {
-        // Если есть признаки обоих форматов (например, выгрузили всё в один файл),
-        // отдаем приоритет каталогу, либо можно возвращать unknown и спрашивать.
-        // Пока приоритет каталогу.
-        return FileFormat.catalog;
-      } else if (hasCatalogSigns) {
-        return FileFormat.catalog;
-      } else if (hasOrderSigns) {
-        return FileFormat.orders;
-      } else {
-        return FileFormat.unknown;
-      }
+      // Приоритет: 
+      // 1. Явный бэкап заказов (id заказа)
+      // 2. Потребность (если нет признаков каталога)
+      // 3. Каталог
+      // 4. Потребность (если есть смешанные признаки)
+      if (hasOrderSigns) return FileFormat.orders;
+      if (hasNeedSigns && !hasCatalogSigns) return FileFormat.need;
+      if (hasCatalogSigns) return FileFormat.catalog;
+      if (hasNeedSigns) return FileFormat.need;
+
+      return FileFormat.unknown;
     } catch (e) {
+      debugPrint('FileFormatDetector error: $e');
       return FileFormat.unknown;
     }
   }

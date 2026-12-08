@@ -9,85 +9,202 @@ import '../database/database_helper.dart';
 import '../models/product.dart';
 import '../models/import_state.dart';
 import '../utils/data_normalizer.dart';
+import '../utils/app_logger.dart';
 
 class ImportService {
   
-  // === 1. АНАЛИЗ ЛИСТА ===
+  // Словарь вынесен на уровень класса (сюда!)
+  static const Map<String, List<String>> _columnKeywords = {
+    'name': [
+      'назван', 'наимен', 'номенкл', 'препарат', 'продукт', 'товар', 'удобрен', 'средств', 'сзр',
+    ],
+    'category': [
+      'категор', 'групп', 'раздел', 'класс', 'тип', 'вид', 'назнач', 'характ', 'действ',
+    ],
+    'composition': [
+      'действ', 'веществ', 'состав', 'формул', 'компонент', 'дв',
+    ],
+    'manufacturer': [
+      'производ', 'произв', 'изготов', 'компан', 'бренд', 'фирм', 'вендор', 'торгов',
+    ],
+    'package': [
+      'фасов', 'упак', 'объём', 'объем', 'объ', 'тар', 'единиц',
+    ],
+    'rate': [
+      'норм', 'расход', 'дозир', 'норматив',
+    ],
+    'price': [
+      'цен', 'стоим', 'прайс', 'тариф', 'ндс', 'руб',
+    ],
+    'description': [
+      'описан', 'примен', 'характ', 'назнач', 'свойств', 'инструкц',
+    ],
+    'cultures': [
+      'культур', 'обрабат', 'растен', 'посев',
+    ],
+    'diseases': [
+      'болезн', 'заболев', 'вредит', 'вредн', 'сорн', 'защит',
+    ],
+    'unit': [
+      'ед. изм', 'ед.изм', 'единиц', 'измерен','ед.',
+    ],
+  };
+
+  /// Проверяет, является ли строка разделителем категории.
+  /// Возвращает название категории, если строка — разделитель, иначе null.
+  ///
+  /// Критерии разделителя:
+  /// 1. Не более 2 непустых ячеек (у препарата всегда заполнено 4–7).
+  /// 2. Хотя бы одна непустая ячейка содержит текст ≤50 символов и ≤5 слов,
+  ///    который нормализуется в известный тип препарата.
+  /// Это отсекает ложные срабатывания на длинных описаниях состава
+  /// (например, «Микробиологический фунгицид для защиты...»).
+  static String? _detectCategoryInRow(List<Data?> row, int nameIdx) {
+    // 1. Строка должна быть почти пустой
+    int nonEmptyCount = 0;
+    for (int c = 0; c < row.length; c++) {
+      if (c == nameIdx) continue; 
+      final val = row[c]?.value?.toString().trim() ?? '';
+      if (val.isNotEmpty) nonEmptyCount++;
+    }
+    if (nonEmptyCount > 2) return null;
+
+    // 2. Ищем короткий текст, который нормализуется в известный тип
+    for (int c = 0; c < row.length; c++) {
+      final val = row[c]?.value?.toString().trim() ?? '';
+      if (val.isEmpty) continue;
+      if (val.length > 50) continue;
+
+      // НЕ считаем разделителем служебные строки
+      final upper = val.toUpperCase();
+      if (upper.startsWith('ИТОГО') ||
+          upper.startsWith('ВСЕГО') ||
+          upper.startsWith('СУММА') ||
+          upper.startsWith('ПРИМЕЧАНИЕ')) {
+        continue;
+      }
+
+      final norm = DataNormalizer.normalizeProductType(val);
+      if (norm != 'Другое') return norm;
+    }
+    return null;
+  }
+
+  // === 1. АНАЛИЗ ЛИСТА (Скоринг шапки) ===
   static SheetConfig? analyzeSheet(Sheet sheet, String sheetName) {
-    // 1. Определяем формат (Каталог с колонкой "Тип" или Прайс-лист с "№ п/п")
-    String? format;
+    int bestScore = 0;
     int headerRowIndex = -1;
 
+    // 1. Поиск строки шапки: корни в каждой ячейке + проверка данных под ней
     for (int i = 0; i < sheet.rows.length && i < 30; i++) {
       final row = sheet.rows[i];
       if (row.isEmpty) continue;
       final rowStr = row.map((c) => c?.value?.toString().toLowerCase() ?? '').join(' ');
-      
-      if (rowStr.contains('тип') && rowStr.contains('название')) {
-        format = 'catalog';
-        headerRowIndex = i;
-        break;
+
+      if (rowStr.contains('id заказа')) return null;
+
+      int score = 0;
+      for (final cell in row) {
+        final lower = (cell?.value?.toString() ?? '').toLowerCase().trim();
+        if (lower.isEmpty) continue;
+
+        // Проверяем: содержит ли ячейка хоть один корень хотя бы из одного поля
+        for (var entry in _columnKeywords.entries) {
+          if (entry.value.any((kw) => lower.contains(kw))) {
+            score++;
+            break;
+          }
+        }
       }
-      if (rowStr.contains('препарат') || rowStr.contains('наименование')) {
-        format = 'price';
+
+      // Проверка: под шапкой должно быть хотя бы 2 непустые строки с данными
+      int dataBelow = 0;
+      for (int j = i + 1; j < sheet.rows.length && j < i + 5; j++) {
+        final belowRow = sheet.rows[j];
+        final nonEmpty = belowRow
+            .where((c) => (c?.value?.toString().trim().isNotEmpty) ?? false)
+            .length;
+        if (nonEmpty >= 2) dataBelow++;
+      }
+
+      if (score > bestScore && score >= 3 && dataBelow >= 2) {
+        bestScore = score;
         headerRowIndex = i;
-        break;
       }
     }
 
-    if (format == null || headerRowIndex == -1) return null;
+    if (headerRowIndex == -1) return null;
 
     final headerRow = sheet.rows[headerRowIndex];
     final headerLabels = headerRow.map((c) => c?.value?.toString().trim() ?? '').toList();
     
-    // 2. Ищем возможные колонки по корням слов
-    final Map<String, List<int>> availableColumns = {
-      'name': [], 'category': [], 'composition': [], 'manufacturer': [],
-      'package': [], 'rate': [], 'price': [], 'description': [],
-      'cultures': [], 'diseases': [],
-    };
+    // 2. Распределение колонок с учетом весов
+    final Map<String, List<int>> availableColumns = {};
+    final Map<String, int?> selectedColumns = {};
 
-    final keywords = {
-      'name': ['препарат', 'название', 'наименование'],
-      'category': ['тип', 'категория'],
-      'composition': ['состав', 'действующ', 'веществ', 'дв'],
-      'manufacturer': ['производитель'],
-      'package': ['упаковк', 'фасовк'],
-      'rate': ['норм', 'расход'],
-      'price': ['цен', 'стоим', 'руб'],
-      'description': ['описан', 'примен', 'характеристик'],
-      'cultures': ['культур', 'обрабат'],
-      'diseases': ['болезн', 'заболев', 'вредит'],
-    };
+    _columnKeywords.forEach((field, keywords) {
+      availableColumns[field] = [];
+      int? bestIdx = null;
+      int bestColScore = 0;
 
-    for (int i = 0; i < headerLabels.length; i++) {
-      final lower = headerLabels[i].toLowerCase();
-      if (lower.isEmpty) continue;
-      
-      for (var entry in keywords.entries) {
-        for (var kw in entry.value) {
-          if (lower.contains(kw)) {
-            availableColumns[entry.key]!.add(i);
-            break; 
+      for (int i = 0; i < headerLabels.length; i++) {
+        final lower = headerLabels[i].toLowerCase().trim();
+        if (lower.isEmpty) continue;
+
+        int colScore = 0;
+        for (int k = 0; k < keywords.length; k++) {
+          if (lower.contains(keywords[k])) {
+            int weight = (keywords.length - k) * 10 + keywords[k].length;
+            if (weight > colScore) colScore = weight;
+          }
+        }
+        // Специальная проверка: заголовок ровно "ед" или "ед." (без других слов)
+        if (field == 'unit' && (lower == 'ед' || lower == 'ед.')) {
+          if (colScore < 15) colScore = 15; // приоритет выше, чем у случайных вхождений
+        }
+        // Для unit: исключаем ячейки, которые явно про цену
+        if (field == 'unit' && (lower.contains('цен') || lower.contains('стоим') || lower.contains('руб'))) {
+          colScore = 0;
+        }
+
+        if (colScore > 0) {
+          availableColumns[field]!.add(i);
+          if (colScore > bestColScore) {
+            bestColScore = colScore;
+            bestIdx = i;
           }
         }
       }
-    }
-
-    // По умолчанию выбираем первую найденную колонку для каждого поля
-    final Map<String, int?> selectedColumns = {};
-    availableColumns.forEach((key, indices) {
-      selectedColumns[key] = indices.isNotEmpty ? indices.first : null;
+      selectedColumns[field] = bestIdx;
     });
 
+    // 3. Определяем формат
+    final hasCategoryCol = availableColumns['category']!.isNotEmpty;
+    final dataRows = sheet.rows.sublist(headerRowIndex + 1);
+
+    // Собираем категории из разделителей (если колонки нет)
+    final List<String> detectedCats = [];
+    if (!hasCategoryCol) {
+      for (var row in dataRows) {
+        if (row.isEmpty) continue;
+        final cat = _detectCategoryInRow(row, selectedColumns['name'] ?? -1);
+        if (cat != null && !detectedCats.contains(cat)) {
+          detectedCats.add(cat);
+        }
+      }
+    }
     return SheetConfig(
       sheetName: sheetName,
-      format: format,
+      format: hasCategoryCol ? 'catalog' : 'pricelist',
+      categorySource: hasCategoryCol 
+          ? CategorySource.column 
+          : (detectedCats.isNotEmpty ? CategorySource.separatorRows : CategorySource.fallbackOnly),
+      detectedCategories: detectedCats,
       headerLabels: headerLabels,
       availableColumns: availableColumns,
       selectedColumns: selectedColumns,
       headerRowIndex: headerRowIndex,
-      dataRows: sheet.rows.sublist(headerRowIndex + 1),
+      dataRows: dataRows,
     );
   }
 
@@ -97,8 +214,10 @@ class ImportService {
     SheetStats stats, {
     required List<String> knownCultures,
     required List<String> knownDiseases,
+    required List<String> knownActiveIngredients,
     required bool ignoreEmptyCells,
   }) {
+
     final List<Product> products = [];
     final int nameIdx = config.selectedColumns['name'] ?? -1;
     if (nameIdx == -1) return products;
@@ -112,6 +231,9 @@ class ImportService {
     final descIdx = config.selectedColumns['description'] ?? -1;
     final cultIdx = config.selectedColumns['cultures'] ?? -1;
     final disIdx = config.selectedColumns['diseases'] ?? -1;
+    final unitIdx = config.selectedColumns['unit'] ?? -1;
+
+    String currentCategory = config.fallbackCategory;
 
     for (int i = 0; i < config.dataRows.length; i++) {
       final row = config.dataRows[i];
@@ -119,24 +241,36 @@ class ImportService {
 
       String getCell(int idx) => (idx != -1 && idx < row.length) ? (row[idx]?.value?.toString().trim() ?? '') : '';
 
+      /// 1. Проверяем на строку-разделитель (только если колонки "Категория" нет)
+      if (config.categorySource != CategorySource.column) {
+        final cat = _detectCategoryInRow(row, nameIdx);
+        if (cat != null) {
+          currentCategory = cat;
+          continue;
+        }
+      }
+
+      // 2. Парсим препарат
       final name = getCell(nameIdx);
       if (name.isEmpty) continue; // Название обязательно всегда
 
-      // Пропускаем строки-разделители (например, ГЕРБИЦИДЫ), если нет колонки категории
-      if (categoryIdx == -1) {
-         final upper = name.toUpperCase();
-         if (upper == 'ГЕРБИЦИДЫ' || upper == 'ИНСЕКТИЦИДЫ' || upper == 'ФУНГИЦИДЫ') continue;
-      }
+      // Пропускаем очевидный мусор (итого, всего)
+      final upperName = name.toUpperCase();
+      if (upperName.startsWith('ИТОГО') || upperName.startsWith('ВСЕГО')) continue;
 
       stats.totalRows++;
 
+      // Нормализуем категорию (приводим к единственному числу и исправляем опечатки)
+      // Сохраняем «сырой» тип, нормализация произойдёт на шаге «Типы»
       final category = getCell(categoryIdx);
       final composition = getCell(compIdx);
       final manufacturer = getCell(manIdx);
       final package = getCell(packIdx);
-      final rateStr = getCell(rateIdx);
+      // Убираем пробелы вокруг дефиса/тире в норме расхода
+      final rateStr = getCell(rateIdx).replaceAll(RegExp(r'\s*[-–—]\s*'), '-');
       final priceStr = getCell(priceIdx);
       final description = getCell(descIdx);
+      final unitStr = getCell(unitIdx);
 
       // Нормализация
       double? price;
@@ -154,11 +288,14 @@ class ImportService {
       List<String> cultures = [];
       final cultStr = getCell(cultIdx);
       if (cultStr.isNotEmpty) {
-         for (var c in cultStr.split(',')) {
+         for (var c in DataNormalizer.splitRespectingBrackets(cultStr)) {
             final norm = DataNormalizer.normalizeCategoryNameSync(c, isCulture: true, knownCultures: knownCultures, knownDiseases: knownDiseases);
             if (norm.isNotEmpty) {
-               cultures.add(norm);
-               if (!knownCultures.contains(norm)) stats.newCultures.add(norm);
+              cultures.add(norm);
+              if (!knownCultures.contains(norm)) {
+                stats.newCultures.add(norm);
+                knownCultures.add(norm);
+            }
             }
          }
       }
@@ -166,26 +303,95 @@ class ImportService {
       List<String> diseases = [];
       final disStr = getCell(disIdx);
       if (disStr.isNotEmpty) {
-         for (var d in disStr.split(',')) {
+         for (var d in DataNormalizer.splitRespectingBrackets(disStr)) {
             final norm = DataNormalizer.normalizeCategoryNameSync(d, isCulture: false, knownCultures: knownCultures, knownDiseases: knownDiseases);
             if (norm.isNotEmpty) {
                diseases.add(norm);
-               if (!knownDiseases.contains(norm)) stats.newDiseases.add(norm);
+               if (!knownDiseases.contains(norm)) {
+                stats.newDiseases.add(norm);
+                knownDiseases.add(norm);
+               }
             }
          }
       }
 
+      final compositionStr = getCell(compIdx);
+      
+      // НОВАЯ ЛОГИКА ПАРСИНГА ДВ
+      List<ProductActiveIngredient> parsedAIs = [];
+      if (compositionStr.isNotEmpty) {
+        final rawIngredients = DataNormalizer.parseComposition(compositionStr);
+        for (var item in rawIngredients) {
+          final rawName = item['substance'] ?? '';
+          // Нормализуем название ДВ
+          final normName = DataNormalizer.normalizeActiveIngredientName(rawName, knownActiveIngredients);
+          
+          if (normName.isNotEmpty) {
+            final qtyStr = item['qty'];
+            final qty = qtyStr != null && qtyStr.isNotEmpty ? double.tryParse(qtyStr.replaceAll(',', '.')) : null;
+            
+            parsedAIs.add(ProductActiveIngredient(
+              name: normName,
+              concentration: qty,
+              unit: item['unit'] ?? '',
+            ));
+            
+            // Если это новое ДВ, запоминаем его для следующих строк
+            if (!knownActiveIngredients.contains(normName)) {
+              knownActiveIngredients.add(normName);
+            }
+          }
+        }
+      }
+
+
+      // --- Сборка нормы расхода с учётом колонки единиц ---
+      String finalRate = rateStr;
+      if (rateStr.isNotEmpty && unitStr.isNotEmpty) {
+        // Проверяем, есть ли уже буквы/слэш в норме (значит, единица уже есть)
+        final hasFullUnitInRate = RegExp(
+          r'/\s*(га|т|кг|л|шт)\b',
+          caseSensitive: false,
+        ).hasMatch(rateStr);
+
+        if (!hasFullUnitInRate) {
+          if (unitStr.contains('/')) {
+            finalRate = '$rateStr $unitStr';
+          } else {
+            finalRate = '$rateStr $unitStr/га';
+          }
+        }
+      }
+
+      // --- Сборка фасовки с учётом колонки единиц ---
+      String finalPackage = package;
+      if (package.isNotEmpty && unitStr.isNotEmpty) {
+        final hasUnitInPackage = RegExp(
+          r'\b(мг|мл|кг|г|л|шт|уп)\b',
+          caseSensitive: false,
+        ).hasMatch(package);
+        if (!hasUnitInPackage) {
+          // Берём числитель из единицы: "л/га" → "л", "л" → "л"
+          final numerator = unitStr.contains('/') ? unitStr.split('/').first : unitStr;
+          finalPackage = '$package $numerator';
+        }
+      }
+
       products.add(Product(
         name: name,
-        category: category, // Может быть пустым, проверим при сохранении
+        category: category,
         composition: composition.isNotEmpty ? composition : null,
         manufacturer: manufacturer.isNotEmpty ? manufacturer : null,
-        package: package.isNotEmpty ? package : null,
-        consumptionRate: rateStr.isNotEmpty ? rateStr : null,
+        package: finalPackage.isNotEmpty ? finalPackage : null,
+        consumptionRate: finalRate.isNotEmpty ? finalRate : null,
+        rateUnit: finalRate.isNotEmpty 
+            ? DataNormalizer.extractRateUnit(finalRate) 
+            : null,  
         price: price,
         description: description.isNotEmpty ? description : null,
         cultures: cultures,
         diseases: diseases,
+        activeIngredients: parsedAIs,
       ));
       stats.accepted++;
     }
@@ -214,19 +420,24 @@ class ImportService {
   }
 
   // === 4. УМНОЕ СЛИЯНИЕ ДУБЛЕЙ ===
-  static Product mergeDuplicates(DuplicateGroup group, String prioritySheetName) {
-    // 1. Находим приоритетный вариант (основу)
-    var priorityVariant = group.variants.firstWhere(
-      (v) => v.sheetName == prioritySheetName, 
-      orElse: () => group.variants.first
-    );
+  static Product mergeDuplicates(DuplicateGroup group, String? prioritySheetName, {int? variantIndex}) {
+    // 1. Находим приоритетный вариант
+    DuplicateVariant priorityVariant;
+    if (variantIndex != null && variantIndex >= 0 && variantIndex < group.variants.length) {
+      priorityVariant = group.variants[variantIndex];
+    } else {
+      priorityVariant = group.variants.firstWhere(
+        (v) => v.sheetName == prioritySheetName,
+        orElse: () => group.variants.first,
+      );
+    }
     var merged = priorityVariant.product;
 
     // 2. Дополняем пустые поля из других вариантов
     for (var variant in group.variants) {
-      if (variant.sheetName == prioritySheetName) continue;
+      if (identical(variant, priorityVariant)) continue;
       var p = variant.product;
-      
+            
       merged = Product(
         id: merged.id,
         name: merged.name,
@@ -295,100 +506,124 @@ class ImportService {
   }
 
   // === 6. ПРИМЕНЕНИЕ ИМПОРТА ===
-  static Future<ImportResult> applyImport(ImportState state) async {
-    final db = DatabaseHelper.instance;
-    final database = await db.database;
-    
-    int added = 0;
-    int updated = 0;
-    int skipped = 0;
-    List<String> errors = [];
+  static Future<ImportResult> applyImport(ImportState state) async 
+  { try{
+      final db = DatabaseHelper.instance;
+      final database = await db.database;
+      
+      int added = 0;
+      int updated = 0;
+      int skipped = 0;
+      List<String> errors = [];
 
-    final existingNamesSet = await db.getExistingProductNames();
+      final allProducts = await db.getAllProducts();
+      final existingProductsMap = {
+        for (var prod in allProducts)
+          prod.name.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase(): prod
+      };
 
-    await database.transaction((txn) async {
-      for (var p in state.parsedProducts) {
-        bool isExisting = existingNamesSet.contains(p.name.trim().toLowerCase());
-        
-        // 1. Валидация для новых препаратов
-        if (!isExisting && p.category.isEmpty) {
-          skipped++;
-          errors.add('${p.name}: нет категории (пропущен)');
-          continue;
-        }
 
-        // 2. Обновление существующего
-        if (isExisting) {
-          if (state.mode == ImportMode.addOnly) {
+      await database.transaction((txn) async {
+        for (var p in state.parsedProducts) {
+          final normName = p.name.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+          final existingProduct = existingProductsMap[normName];
+          final isExisting = existingProduct != null;
+
+          // 1. Применяем маппинг типов из шага "Типы"
+          final String finalCategory;
+          if (state.typeMappings.containsKey(p.category)) {
+            // Пользователь явно выбрал тип → нормализуем на всякий случай
+            finalCategory = DataNormalizer.normalizeProductType(state.typeMappings[p.category]!);
+          } else {
+            // Не маппил: пробуем нормализовать, но если не получается — оставляем как в файле
+            final norm = DataNormalizer.normalizeProductType(p.category);
+            finalCategory = norm == 'Другое' ? p.category : norm;
+          }
+
+          // 2. Валидация для НОВЫХ препаратов
+          if (!isExisting && finalCategory.trim().isEmpty) {
             skipped++;
+            errors.add('${p.name}: нет категории (пропущен)');
             continue;
           }
-          
-          final existingProducts = await txn.query('products', columns: ['id'], where: 'name = ?', whereArgs: [p.name.trim()]);
-          if (existingProducts.isNotEmpty) {
-            final id = existingProducts.first['id'] as int;
-            
+
+          // 3. Обновление существующего
+          if (isExisting) {
+            if (state.mode == ImportMode.addOnly) {
+              skipped++;
+              continue;
+            }
+
+            final id = existingProduct.id!;
+
             if (state.ignoreEmptyCells) {
-              // УМНОЕ ОБНОВЛЕНИЕ: берем старые данные, если новые пустые
-              final existingMaps = await txn.rawQuery('''
-                SELECT p.*, c.name as category, m.name as manufacturer 
-                FROM products p
-                LEFT JOIN categories c ON p.category_id = c.id
-                LEFT JOIN manufacturers m ON p.manufacturer_id = m.id
-                WHERE p.id = ?
-              ''', [id]);
-              
-              if (existingMaps.isNotEmpty) {
-                final existingProduct = Product.fromMap(existingMaps.first);
-                
-                // Сливаем: приоритет у новых данных, если они не пусты
-                final mergedProduct = Product(
-                  id: id,
-                  name: p.name, // Название всегда берем новое (или старое, они совпадают)
-                  category: p.category.isNotEmpty ? p.category : existingProduct.category,
-                  composition: p.composition ?? existingProduct.composition,
-                  manufacturer: p.manufacturer ?? existingProduct.manufacturer,
-                  package: p.package ?? existingProduct.package,
-                  consumptionRate: p.consumptionRate ?? existingProduct.consumptionRate,
-                  price: p.price ?? existingProduct.price,
-                  description: p.description ?? existingProduct.description,
-                  // Культуры/болезни берем из файла, если они там не пусты
-                  cultures: p.cultures.isNotEmpty ? p.cultures : existingProduct.cultures,
-                  diseases: p.diseases.isNotEmpty ? p.diseases : existingProduct.diseases,
-                );
-                
-                await db.updateProduct(mergedProduct);
-                updated++;
-              }
+              final mergedProduct = Product(
+                id: id,
+                name: p.name,
+                // ИСПОЛЬЗУЕМ finalCategory, а не p.category
+                category: finalCategory.isNotEmpty ? finalCategory : existingProduct.category,
+                composition: p.composition ?? existingProduct.composition,
+                manufacturer: p.manufacturer ?? existingProduct.manufacturer,
+                package: p.package ?? existingProduct.package,
+                consumptionRate: p.consumptionRate ?? existingProduct.consumptionRate,
+                price: p.price ?? existingProduct.price,
+                description: p.description ?? existingProduct.description,
+                cultures: p.cultures.isNotEmpty ? p.cultures : existingProduct.cultures,
+                diseases: p.diseases.isNotEmpty ? p.diseases : existingProduct.diseases,
+                activeIngredients: p.activeIngredients.isNotEmpty ? p.activeIngredients : [],
+              );
+              await db.updateProductWithExecutor(mergedProduct, txn);
+              updated++;
             } else {
-              // ПОЛНАЯ ПЕРЕЗАПИСЬ (ignoreEmptyCells == false)
-              final updatedProduct = p.copyWith(id: id);
-              await db.updateProduct(updatedProduct);
+              // ❗ Заменяем category на finalCategory
+              await db.updateProductWithExecutor(
+                p.copyWith(id: id, category: finalCategory),
+                txn,
+              );
               updated++;
             }
           }
-        } 
-        // 3. Добавление нового
-        else {
-          if (state.mode == ImportMode.updateOnly) {
-            skipped++;
-            continue;
+          // 4. Добавление нового
+          else {
+            if (state.mode == ImportMode.updateOnly) {
+              skipped++;
+              continue;
+            }
+            // ❗ Вставляем с finalCategory (чтобы работал маппинг типов)
+            final productToInsert = p.copyWith(category: finalCategory);
+            final newId = await db.insertProductWithExecutor(productToInsert, txn);
+            added++;
+            existingProductsMap[normName] = productToInsert.copyWith(id: newId);
           }
-          await db.insertProduct(p);
-          added++;
-          existingNamesSet.add(p.name.trim().toLowerCase());
         }
-      }
-    });
-
-    return ImportResult(
-      added: added, 
-      updated: updated, 
-      skipped: skipped, 
-      errors: errors,
-      newCultures: state.sheetStats.values.fold(0, (sum, s) => sum + s.newCultures.length),
-      newDiseases: state.sheetStats.values.fold(0, (sum, s) => sum + s.newDiseases.length),
+      }).timeout(
+              const Duration(seconds: 60),
+              onTimeout: () {
+                throw Exception(
+                  'Импорт занял больше 60 секунд и был прерван. '
+                  'Скорее всего, в БД осталась блокировка — перезапустите приложение.',
+                );
+              },
+            );
+      
+      return ImportResult(
+        added: added, 
+        updated: updated, 
+        skipped: skipped, 
+        errors: errors,
+        newCultures: state.sheetStats.values.fold(0, (sum, s) => sum + s.newCultures.length),
+        newDiseases: state.sheetStats.values.fold(0, (sum, s) => sum + s.newDiseases.length),
+      );
+  } catch (e, st) {
+    AppLogger().e(
+      'applyImport: ошибка импорта каталога '
+      '(продуктов в очереди: ${state.parsedProducts.length}, режим: ${state.mode})',
+      error: e,
+      stackTrace: st,
     );
+    rethrow; // Важно: пробрасываем дальше, чтобы UI показал ошибку
+  }
+    
   }
 
 }
