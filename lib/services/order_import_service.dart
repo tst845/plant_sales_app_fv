@@ -1,11 +1,12 @@
 // lib/services/order_import_service.dart
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:excel/excel.dart' hide Border;
+import 'package:excel_plus/excel_plus.dart' hide Border;
 import 'dart:io';
 import '../database/database_helper.dart';
 import '../models/order.dart';
 import '../models/product.dart';
+import '../utils/money.dart';
 
 
 class OrderImportService {
@@ -40,131 +41,192 @@ class OrderImportService {
         if (context.mounted) _showMessage(context, 'Не выбрано ни одного листа для импорта');
         return;
       }
+      // Показываем прогресс парсинга
+      if (context.mounted) {
+        showDialog(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => const AlertDialog(
+            content: Row(children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 20),
+              Text('Чтение файла...'),
+            ]),
+          ),
+        );
+      }
+      final progressStart = DateTime.now();
+      await WidgetsBinding.instance.endOfFrame;
 
       List<Order> parsedOrders = [];
       Map<int, List<OrderItem>> itemsForExistingOrders = {};
       List<String> parseErrors = [];
 
-      // --- ПАРСИНГ ЗАКАЗОВ ---
-      if (ordersSheetName != null) {
-        final sheet = excel.tables[ordersSheetName]!;
-        int headerRow = _findHeaderRow(sheet, [
-          ['id', 'номер'], 
-          ['клиент', 'заказчик', 'контрагент']
-        ]);
-        if (headerRow == -1) {
-          if (context.mounted) _showMessage(context, 'Не найдены обязательные колонки в листе Заказы (ID, Клиент)');
-          return;
+      try {
+        // --- ПАРСИНГ ЗАКАЗОВ ---
+        if (ordersSheetName != null) {
+          final sheet = excel.tables[ordersSheetName]!;
+          int headerRow = _findHeaderRow(sheet, [
+            ['id', 'номер'], 
+            ['клиент', 'заказчик', 'контрагент']
+          ]);
+          if (headerRow == -1) {
+            if (context.mounted) _showMessage(context, 'Не найдены обязательные колонки в листе Заказы (ID, Клиент)');
+            return;  // finally закроет прогресс
+          }
+
+
+        
+          final headers = sheet.rows[headerRow].map((c) => _safeCellText(c).toLowerCase()).toList();
+          int idIdx = _findCol(headers, ['id', 'номер']);
+          int clientIdx = _findCol(headers, ['клиент', 'заказчик']);
+          int dateIdx = _findCol(headers, ['дата']);
+          int statusIdx = _findCol(headers, ['статус']);
+          int notesIdx = _findCol(headers, ['примечан', 'коммент']);
+
+          for (int i = headerRow + 1; i < sheet.rows.length; i++) {
+            if ((i - headerRow - 1) > 0 && (i - headerRow - 1) % 50 == 0) {
+              await Future.delayed(Duration.zero);
+            }
+            final row = sheet.rows[i];
+            if (row.isEmpty) continue;
+
+          
+            final idStr = _safeCellText(row[idIdx]);
+            final client = _safeCellText(row[clientIdx]);
+            
+            if (idStr.isEmpty || client.isEmpty) {
+              parseErrors.add('Заказы, строка ${i+1}: пропущен ID или Клиент');
+              continue;
+            }
+
+            final id = _parseIntLoose(idStr);
+            if (id == null) {
+              parseErrors.add('Заказы, строка ${i+1}: некорректный ID ($idStr)');
+              continue;
+            }
+
+            DateTime? date;
+            if (dateIdx != -1) {
+              date = _parseRuDate(_safeCellText(row[dateIdx]));
+            }
+            if (date == null) {
+              parseErrors.add(
+                'Заказы, строка ${i + 1}: не распознана дата '
+                '«${_safeCellText(row[dateIdx])}» — оставлена текущая',
+              );
+              date = DateTime.now();
+            }
+
+            parsedOrders.add(Order(
+              id: id, clientName: client, orderDate: date, items: [],
+              status: statusIdx != -1 ? _safeCellText(row[statusIdx]) : 'Новый',
+              notes: notesIdx != -1 ? _safeCellText(row[notesIdx]) : null,
+            ));
+          }
         }
 
-        final headers = sheet.rows[headerRow].map((c) => _safeCellText(c).toLowerCase()).toList();
-        int idIdx = _findCol(headers, ['id', 'номер']);
-        int clientIdx = _findCol(headers, ['клиент', 'заказчик']);
-        int dateIdx = _findCol(headers, ['дата']);
-        int statusIdx = _findCol(headers, ['статус']);
-        int notesIdx = _findCol(headers, ['примечан', 'коммент']);
-
-        for (int i = headerRow + 1; i < sheet.rows.length; i++) {
-          final row = sheet.rows[i];
-          if (row.isEmpty) continue;
-          
-          final idStr = _safeCellText(row[idIdx]);
-          final client = _safeCellText(row[clientIdx]);
-          
-          if (idStr.isEmpty || client.isEmpty) {
-            parseErrors.add('Заказы, строка ${i+1}: пропущен ID или Клиент');
-            continue;
+        // --- ПАРСИНГ ПОЗИЦИЙ ---
+        if (itemsSheetName != null) {
+          final sheet = excel.tables[itemsSheetName]!;
+          int headerRow = _findHeaderRow(sheet, [
+            ['id заказа', 'заказ'], 
+            ['наименование', 'название', 'препарат']
+          ]);
+          if (headerRow == -1) {
+            if (context.mounted) _showMessage(context, 'Не найдены обязательные колонки в листе Позиции (ID заказа, Наименование)');
+            return;  // finally закроет прогресс
           }
 
-          final id = _parseIntLoose(idStr);
-          if (id == null) {
-            parseErrors.add('Заказы, строка ${i+1}: некорректный ID ($idStr)');
-            continue;
+          final headers = sheet.rows[headerRow].map((c) => _safeCellText(c).toLowerCase()).toList();
+          int orderIdIdx = _findCol(headers, ['id заказа', 'заказ']);
+          int prodIdIdx = _findCol(headers, ['id препарата', 'id товара']);
+          int nameIdx = _findCol(headers, ['наименование', 'название']);
+          if (nameIdx == -1) {
+            nameIdx = _findCol(headers, ['препарат']);
           }
+          int priceIdx = _findCol(headers, ['цена']);
+          int discIdx = _findCol(headers, ['скидк']);
+          int rateIdx = _findCol(headers, ['норм']);
+          int areaIdx = _findCol(headers, ['площад']);
+          int rateUnitIdx = _findCol(headers, ['ед. изм. норм', 'ед. нормы', 'единица нормы', 'rate_unit']);
+          int priceUnitIdx = _findCol(headers, ['ед. цены', 'ед. изм. цены', 'package_unit', 'единица цены']);
+          int legacyUnitIdx = _findCol(headers, ['ед', 'измер']);
 
-          DateTime? date;
-          if (dateIdx != -1) {
-            date = _parseRuDate(_safeCellText(row[dateIdx]));
-          }
-          if (date == null) {
-            parseErrors.add(
-              'Заказы, строка ${i + 1}: не распознана дата '
-              '«${_safeCellText(row[dateIdx])}» — оставлена текущая',
+          // Индекс заказов по ID — быстрый поиск позиции без O(n×m)
+          final Map<int, Order> ordersById = {
+            for (final o in parsedOrders)
+              if (o.id != null) o.id!: o,
+          };
+
+          for (int i = headerRow + 1; i < sheet.rows.length; i++) {
+            if ((i - headerRow - 1) > 0 && (i - headerRow - 1) % 50 == 0) {
+              await Future.delayed(Duration.zero);
+            }
+            final row = sheet.rows[i];
+            if (row.isEmpty) continue;
+
+            final orderIdStr = _safeCellText(row[orderIdIdx]);
+            final name = _safeCellText(row[nameIdx]);
+
+            if (orderIdStr.isEmpty || name.isEmpty) {
+              parseErrors.add('Позиции, строка ${i+1}: пропущен ID заказа или Наименование');
+              continue;
+            }
+
+            final orderId = _parseIntLoose(orderIdStr);
+            if (orderId == null) continue;
+
+            Order? targetOrder = ordersById[orderId];
+            
+            int? prodId;
+            if (prodIdIdx != -1) {
+              prodId = _parseIntLoose(_safeCellText(row[prodIdIdx]));
+            }
+
+            String? rateUnit;
+            String? packageUnit;
+
+            if (rateUnitIdx != -1 || priceUnitIdx != -1) {
+              // Новый формат
+              rateUnit = rateUnitIdx != -1 ? _safeCellText(row[rateUnitIdx]) : null;
+              packageUnit = priceUnitIdx != -1 ? _safeCellText(row[priceUnitIdx]) : null;
+              if (rateUnit != null && rateUnit.isEmpty) rateUnit = null;
+              if (packageUnit != null && packageUnit.isEmpty) packageUnit = null;
+            } else if (legacyUnitIdx != -1) {
+              // Старый формат: одна колонка — трактуем как packageUnit.
+              // Если значение содержит '/', это скорее единица нормы (маловероятно,
+              // но на всякий случай).
+              final legacy = _safeCellText(row[legacyUnitIdx]);
+              if (legacy.isNotEmpty) {
+                if (legacy.contains('/')) {
+                  rateUnit = legacy;
+                } else {
+                  packageUnit = legacy;
+                }
+              }
+            }
+
+            final item = OrderItem(
+              productId: prodId,
+              productName: name,
+              basePriceCents: priceIdx != -1 ? (Money.parseCents(_safeCellText(row[priceIdx])) ?? 0) : 0,
+              discountBp: discIdx != -1 ? (Money.parseBp(_safeCellText(row[discIdx])) ?? 0) : 0,
+              rate: rateIdx != -1 ? (double.tryParse(_safeCellText(row[rateIdx]).replaceAll(',', '.')) ?? 0) : 1,
+              rateUnit: rateUnit,
+              area: areaIdx != -1 ? (double.tryParse(_safeCellText(row[areaIdx]).replaceAll(',', '.')) ?? 0) : 1,
+              packageUnit: packageUnit ?? 'ед.',
             );
-            date = DateTime.now();
-          }
 
-          parsedOrders.add(Order(
-            id: id, clientName: client, orderDate: date, items: [],
-            status: statusIdx != -1 ? _safeCellText(row[statusIdx]) : 'Новый',
-            notes: notesIdx != -1 ? _safeCellText(row[notesIdx]) : null,
-          ));
-        }
-      }
-
-      // --- ПАРСИНГ ПОЗИЦИЙ ---
-      if (itemsSheetName != null) {
-        final sheet = excel.tables[itemsSheetName]!;
-        int headerRow = _findHeaderRow(sheet, [
-          ['id заказа', 'заказ'], 
-          ['наименование', 'название', 'препарат']
-        ]);
-        if (headerRow == -1) {
-          if (context.mounted) _showMessage(context, 'Не найдены обязательные колонки в листе Позиции (ID заказа, Наименование)');
-          return;
-        }
-
-        final headers = sheet.rows[headerRow].map((c) => _safeCellText(c).toLowerCase()).toList();
-        int orderIdIdx = _findCol(headers, ['id заказа', 'заказ']);
-        int prodIdIdx = _findCol(headers, ['id препарата', 'id товара']);
-        int nameIdx = _findCol(headers, ['наименование', 'название']);
-        if (nameIdx == -1) {
-          nameIdx = _findCol(headers, ['препарат']); // Ищем "препарат" только если нет "наименования"
-        }
-        int priceIdx = _findCol(headers, ['цена']);
-        int discIdx = _findCol(headers, ['скидк']);
-        int rateIdx = _findCol(headers, ['норм']);
-        int areaIdx = _findCol(headers, ['площад']);
-        int unitIdx = _findCol(headers, ['ед', 'измер']);
-
-        for (int i = headerRow + 1; i < sheet.rows.length; i++) {
-          final row = sheet.rows[i];
-          if (row.isEmpty) continue;
-
-          final orderIdStr = _safeCellText(row[orderIdIdx]);
-          final name = _safeCellText(row[nameIdx]);
-
-          if (orderIdStr.isEmpty || name.isEmpty) {
-             parseErrors.add('Позиции, строка ${i+1}: пропущен ID заказа или Наименование');
-             continue;
-          }
-
-          final orderId = _parseIntLoose(orderIdStr);
-          if (orderId == null) continue;
-
-          Order? targetOrder = parsedOrders.where((o) => o.id == orderId).firstOrNull;
-          
-          int? prodId;
-          if (prodIdIdx != -1) {
-            prodId = _parseIntLoose(_safeCellText(row[prodIdIdx]));
-          }
-
-          final item = OrderItem(
-            productId: prodId,
-            productName: name,
-            basePrice: priceIdx != -1 ? (double.tryParse(_safeCellText(row[priceIdx]).replaceAll(',', '.')) ?? 0) : 0,
-            discountPercent: discIdx != -1 ? (double.tryParse(_safeCellText(row[discIdx]).replaceAll(',', '.')) ?? 0) : 0,
-            rate: rateIdx != -1 ? (double.tryParse(_safeCellText(row[rateIdx]).replaceAll(',', '.')) ?? 0) : 1,
-            area: areaIdx != -1 ? (double.tryParse(_safeCellText(row[areaIdx]).replaceAll(',', '.')) ?? 0) : 1,
-            packageUnit: unitIdx != -1 ? _safeCellText(row[unitIdx]) : 'л',
-          );
-
-          if (targetOrder != null) {
-            targetOrder.items.add(item);
-          } else {
-            itemsForExistingOrders.putIfAbsent(orderId, () => []).add(item);
+            if (targetOrder != null) {
+              targetOrder.items.add(item);
+            } else {
+              itemsForExistingOrders.putIfAbsent(orderId, () => []).add(item);
+            }
           }
         }
+      } finally {
+        await _finishProgressWithMinDelay(context, progressStart);
       }
 
       if (parsedOrders.isEmpty && itemsForExistingOrders.isEmpty) {
@@ -210,7 +272,9 @@ class OrderImportService {
           ]),
         ),
       );
+      final saveStart = DateTime.now();
       progressShown = true;
+      await WidgetsBinding.instance.endOfFrame;
 
       final db = DatabaseHelper.instance;
       final database = await db.database;
@@ -241,15 +305,7 @@ class OrderImportService {
             int? resolvedId = item.productId;
             if (resolvedId != null && !productsMap.containsKey(resolvedId)) resolvedId = null;
 
-            if (resolvedId == null) {
-              final existing = productsMap.values.where((p) => p.name.toLowerCase() == item.productName.toLowerCase()).firstOrNull;
-              if (existing != null) {
-                resolvedId = existing.id;
-              } else {
-                resolvedId = await db.createStubProduct(item.productName, executor: txn);
-                productsMap[resolvedId] = Product(id: resolvedId, name: item.productName, category: 'Импортированные (без категории)');
-              }
-            }
+            item = _fillFromCatalog(item, resolvedId, productsMap);
             order.items[i] = item.copyWith(productId: resolvedId);
           }
 
@@ -288,6 +344,7 @@ class OrderImportService {
                         productsMap[resolvedId] = Product(id: resolvedId, name: item.productName, category: 'Импортированные (без категории)');
                       }
                     }
+                    item = _fillFromCatalog(item, resolvedId, productsMap);
                     newItems[i] = item.copyWith(productId: resolvedId);
                  }
 
@@ -319,7 +376,7 @@ class OrderImportService {
         },
       );
 
-      if (context.mounted) Navigator.of(context).pop(); // Закрываем диалог прогресса
+      await _finishProgressWithMinDelay(context, saveStart);
       DatabaseHelper.dbUpdateTrigger.value++; 
 
       String report = 'Импорт заказов завершен.\n';
@@ -487,4 +544,41 @@ class OrderImportService {
       ),
     );
   }
+
+  /// Закрывает прогресс-диалог, выдерживая минимальное время отображения,
+  /// чтобы спиннер не мелькал на быстрых операциях.
+  static Future<void> _finishProgressWithMinDelay(
+    BuildContext context,
+    DateTime startTime, {
+    Duration minDisplay = const Duration(milliseconds: 500),
+  }) async {
+    final elapsed = DateTime.now().difference(startTime);
+    if (elapsed < minDisplay) {
+      await Future.delayed(minDisplay - elapsed);
+    }
+    if (context.mounted) {
+      Navigator.of(context, rootNavigator: true).pop();
+    }
+  }
+
+  /// Заполняет rateUnit/packageUnit из каталога, если в импортируемой позиции они пустые.
+  /// Приоритет — данные из файла; из каталога — только для пропусков.
+  static OrderItem _fillFromCatalog(
+    OrderItem item,
+    int? resolvedId,
+    Map<int, Product> productsMap,
+  ) {
+    if (resolvedId == null) return item;
+    final catalog = productsMap[resolvedId];
+    if (catalog == null) return item;
+    var result = item;
+    if (result.rateUnit == null && catalog.rateUnit != null) {
+      result = result.copyWith(rateUnit: catalog.rateUnit);
+    }
+    if (result.packageUnit == 'ед.' && catalog.derivePackageUnit().isNotEmpty) {
+      result = result.copyWith(packageUnit: catalog.derivePackageUnit());
+    }
+    return result;
+  }
+
 }

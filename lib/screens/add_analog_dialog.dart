@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import '../database/database_helper.dart';
 import '../models/product.dart';
 import 'analog_manager.dart';
+import '../models/units.dart';
+import '../constants/units.dart';
 
 class AddAnalogDialog extends StatefulWidget {
   const AddAnalogDialog({super.key});
@@ -49,8 +51,8 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
   }
 
   final List<String> _types = ['Гербицид', 'Инсектицид', 'Фунгицид', 'Протравитель', 'Десикант', 'Спецпрепарат', 'Родентицид', 'Фумигант', 'Микроудобрение', 'Другое'];
-  final List<String> _ingredientUnits = ['г/л', 'г/кг', '%', 'мл/л'];
-  final List<String> _rateUnits = ['л/га', 'кг/га', 'г/га', 'мл/га', 'л/т', 'кг/т'];
+  final List<String> _ingredientUnits = UnitConstants.ingredientUnits;
+  final List<String> _rateUnits = UnitConstants.rateUnits;
 
   @override
   void initState() {
@@ -66,6 +68,24 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
     _nameCtrl.dispose();
     _rateCtrl.dispose();
     super.dispose();
+  }
+
+  String _defaultIngredientUnit(Product p) {
+    switch (p.aggregateState) {
+      case AggregateState.liquid: return 'г/л';
+      case AggregateState.solid:  return 'г/кг';
+      case AggregateState.tablet: return 'г/таб.';
+      case AggregateState.unknown: return 'г/л';
+    }
+  }
+
+  String _defaultRateUnit(Product p) {
+    switch (p.aggregateState) {
+      case AggregateState.liquid: return 'л/га';
+      case AggregateState.solid:  return 'кг/га';
+      case AggregateState.tablet: return 'шт./га';
+      case AggregateState.unknown: return 'л/га';
+    }
   }
 
   Future<void> _loadSuggestions() async {
@@ -132,7 +152,7 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
           _ingredients.add(AnalogIngredient(
             name: item['substance'] ?? '',
             concentration: item['qty'] ?? '',
-            unit: _ingredientUnits.contains(unit) ? unit : 'г/л',
+            unit: _ingredientUnits.contains(unit) ? unit : _defaultIngredientUnit(p),
           ));
         }
       }
@@ -145,8 +165,8 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
         if (match != null) {
           _rateCtrl.text = match.group(1) ?? '';
         }
-        _rateUnit = p.rateUnit ?? 'л/га';
-        if (!_rateUnits.contains(_rateUnit)) _rateUnit = 'л/га';
+        _rateUnit = p.rateUnit ?? _defaultRateUnit(p);
+        if (!_rateUnits.contains(_rateUnit)) _rateUnit = _defaultRateUnit(p);
       }
       
       _searchResults = [];

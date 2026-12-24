@@ -4,6 +4,9 @@ import '../database/database_helper.dart';
 import '../models/product.dart';
 import '../utils/data_normalizer.dart';
 import '../utils/app_logger.dart';
+import '../constants/units.dart';
+import '../utils/money.dart';
+
 class ProductFormScreen extends StatefulWidget {
   final Product? product; // Если null - создание, иначе - редактирование
 
@@ -15,6 +18,9 @@ class ProductFormScreen extends StatefulWidget {
 
 class _ProductFormScreenState extends State<ProductFormScreen> {
   final _formKey = GlobalKey<FormState>();
+  final FocusNode _nameFocus = FocusNode();
+  Set<String> _existingNameKeys = {};
+  String? _nameError;
 
   late TextEditingController _nameCtrl;
   late TextEditingController _manufacturerCtrl;
@@ -26,7 +32,7 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
   String _packageUnit = 'л';
   
   late TextEditingController _rateValueCtrl;
-  String _rateUnit = 'л/га';
+  String? _rateUnit;
 
   String _selectedCategory = 'Гербициды';
   
@@ -41,47 +47,53 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     'Микроудобрение', 'Другое', 'Феромон', 'Регулятор роста растений'
   ];
 
-  final List<String> _packageUnits = ['л', 'мл', 'кг', 'г', 'шт', 'м'];
-  final List<String> _rateUnits = ['л/га', 'кг/га', 'г/га', 'мл/га', 'л/т', 'кг/т',];
+  final List<String> _packageUnits = UnitConstants.packageUnits;
+  final List<String> _rateUnits = UnitConstants.rateUnits;
 
   @override
   void initState() {
     super.initState();
     final p = widget.product;
+    _nameFocus.addListener(_onNameFocusChanged);
+    _loadExistingNameKeys();
     _nameCtrl = TextEditingController(text: p?.name ?? '');
     _manufacturerCtrl = TextEditingController(text: p?.manufacturer ?? '');
-    _priceCtrl = TextEditingController(text: p?.price?.toString() ?? '');
+    _priceCtrl = TextEditingController(text: Money.formatCents(p?.priceCents));
     _descriptionCtrl = TextEditingController(text: p?.description ?? '');
     
     // Парсим упаковку (например, "10 л")
     _packageValueCtrl = TextEditingController();
     if (p?.package != null) {
-      final parts = p!.package!.split(' ');
-      if (parts.length >= 2) {
-        _packageValueCtrl.text = parts[0];
-        _packageUnit = parts[1];
+      final match = RegExp(r'^([\d.,]+)\s*([а-яёa-z.]+)', caseSensitive: false)
+          .firstMatch(p!.package!);
+      if (match != null) {
+        _packageValueCtrl.text = match.group(1)!;
+        final unit = match.group(2)!.toLowerCase();
+        if (_packageUnits.contains(unit)) _packageUnit = unit;
       } else {
         _packageValueCtrl.text = p.package!;
       }
     }
 
-    // Парсим норму расхода (например, "0,7-1,0 л/га")
+    
+      // Парсим норму расхода. consumptionRate уже без единицы (после fromMap),
+    // единица — в отдельном поле rateUnit.
     _rateValueCtrl = TextEditingController();
-    if (p?.consumptionRate != null) {
-      final rateStr = p!.consumptionRate!;
-      for (var unit in _rateUnits) {
-        if (rateStr.endsWith(unit)) {
-          _rateUnit = unit;
-          _rateValueCtrl.text = rateStr.replaceAll(unit, '').trim();
-          break;
-        }
+    if (p?.consumptionRate != null && p!.consumptionRate!.isNotEmpty) {
+      _rateValueCtrl.text = DataNormalizer.stripUnitsFromRate(p.consumptionRate) ?? '';
+    }
+    // Единица: приоритет у сохранённого p.rateUnit, иначе пытаемся извлечь из legacy consumptionRate
+    if (p?.rateUnit != null && _rateUnits.contains(p!.rateUnit)) {
+      _rateUnit = p.rateUnit;
+    } else if (p?.consumptionRate != null) {
+      final extracted = DataNormalizer.extractRateUnit(p!.consumptionRate);
+      if (extracted != null && _rateUnits.contains(extracted)) {
+        _rateUnit = extracted;
+      } else {
+        _rateUnit = null;
       }
-      if (_rateValueCtrl.text.isEmpty) {
-        _rateValueCtrl.text = rateStr;
-      }
-    } else if (p?.rateUnit != null && _rateUnits.contains(p!.rateUnit)) {
-      // Если нормы нет, но единица сохранена отдельно — берём её
-      _rateUnit = p.rateUnit!;
+    } else {
+      _rateUnit = null;
     }
 
     if (p?.category != null && _categories.contains(p!.category)) {
@@ -95,6 +107,65 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     }
     if (p?.diseases != null) {
       _diseasesList = List<String>.from(p!.diseases);
+    }
+  }
+
+  @override
+  void dispose() {
+    _nameFocus.removeListener(_onNameFocusChanged);
+    _nameFocus.dispose();
+    _nameCtrl.dispose();
+    _manufacturerCtrl.dispose();
+    _priceCtrl.dispose();
+    _descriptionCtrl.dispose();
+    _packageValueCtrl.dispose();
+    _rateValueCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadExistingNameKeys() async {
+    try {
+      final products = await DatabaseHelper.instance.getAllProducts();
+      final keys = <String>{};
+      for (final p in products) {
+        if (p.id != widget.product?.id) {
+          keys.add(DataNormalizer.normalizeProductNameKey(p.name));
+        }
+      }
+      if (mounted) setState(() => _existingNameKeys = keys);
+    } catch (e, st) {
+      AppLogger().e('Не удалось загрузить имена каталога', error: e, stackTrace: st);
+    }
+  }
+
+  void _onNameFocusChanged() {
+    if (!_nameFocus.hasFocus) {
+      _normalizeNameField();
+    }
+  }
+
+  void _normalizeNameField() {
+    final normalized = DataNormalizer.normalizeProductNameDisplay(_nameCtrl.text);
+    if (normalized != _nameCtrl.text) {
+      _nameCtrl.text = normalized;
+      _nameCtrl.selection = TextSelection.collapsed(offset: normalized.length);
+    }
+    _checkNameDuplicate();
+  }
+
+  String? _duplicateMessageFor(String rawName) {
+    final key = DataNormalizer.normalizeProductNameKey(rawName);
+    if (key.isEmpty) return null;
+    if (_existingNameKeys.contains(key)) {
+      return 'Препарат с таким именем уже есть в каталоге';
+    }
+    return null;
+  }
+
+  void _checkNameDuplicate() {
+    final err = _duplicateMessageFor(_nameCtrl.text);
+    if (err != _nameError) {
+      setState(() => _nameError = err);
     }
   }
 
@@ -120,24 +191,37 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
       }
     }
 
+    final displayName = DataNormalizer.normalizeProductNameDisplay(_nameCtrl.text);
+    final dupErr = _duplicateMessageFor(displayName);
+    if (dupErr != null) {
+      setState(() => _nameError = dupErr);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(dupErr), backgroundColor: Colors.red),
+      );
+      return;
+    }
+
     final compositionStr = DataNormalizer.normalizeComposition(_compositionList);
     final packageStr = '${_packageValueCtrl.text.trim()} $_packageUnit'.trim();
-    final rateStr = DataNormalizer.normalizeRate(_rateValueCtrl.text, _rateUnit);
+    final rateValue = DataNormalizer.stripUnitsFromRate(_rateValueCtrl.text);
 
     final product = Product(
       id: widget.product?.id,
-      name: _nameCtrl.text.trim(),
+      name: displayName,
+      formulationType: DataNormalizer.inferFormulationOrState(
+        name: _nameCtrl.text.trim(),
+        composition: compositionStr.isEmpty ? null : compositionStr,
+        rateUnit: _rateValueCtrl.text.trim().isEmpty ? null : _rateUnit,
+      ),
       category: _selectedCategory,
       composition: compositionStr.isEmpty ? null : compositionStr,
       manufacturer: _manufacturerCtrl.text.trim().isEmpty
           ? null
           : _manufacturerCtrl.text.trim(),
       package: _packageValueCtrl.text.trim().isEmpty ? null : packageStr,
-      consumptionRate: _rateValueCtrl.text.trim().isEmpty ? null : rateStr,
-      rateUnit: _rateValueCtrl.text.trim().isEmpty ? null : _rateUnit,  // <-- НОВОЕ
-      price: _priceCtrl.text.trim().isEmpty
-          ? null
-          : double.tryParse(_priceCtrl.text.replaceAll(',', '.')),
+      consumptionRate: rateValue,
+      rateUnit: rateValue == null ? null : _rateUnit,
+      priceCents: Money.parseCents(_priceCtrl.text),
       description:
           _descriptionCtrl.text.trim().isEmpty ? null : _descriptionCtrl.text.trim(),
       cultures: _culturesList,
@@ -155,6 +239,17 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
         if (mounted) Navigator.pop(context, product.id); // <-- Возвращаем существующий ID
       }
     } catch (e, st) {
+      final msg = e.toString();
+      if (msg.contains('UNIQUE constraint') && msg.contains('products.name')) {
+        final dup = 'Препарат с таким именем уже есть в каталоге';
+        if (mounted) {
+          setState(() => _nameError = dup);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(dup), backgroundColor: Colors.red),
+          );
+        }
+        return;
+      }
       AppLogger().e('Ошибка сохранения препарата "${product.name}"', error: e, stackTrace: st);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -164,6 +259,30 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
     }
 
   }
+
+  String? _nameHelperText() {
+    final name = _nameCtrl.text;
+    if (name.trim().isEmpty) return null;
+    final form = DataNormalizer.inferFormulationType(name);
+    if (form != null) return 'Распознана ПФ: $form';
+    final state = DataNormalizer.inferAggregateStateFromComposition(
+        _compositionList.isNotEmpty
+            ? DataNormalizer.normalizeComposition(_compositionList)
+            : null);
+    if (state != null) return 'По составу определён: ${_stateLabel(state)}';
+    final fromUnits = DataNormalizer.inferAggregateStateFromUnits(_rateUnit);
+    if (fromUnits != null) return 'По единицам определён: ${_stateLabel(fromUnits)}';
+    return null;
+  }
+
+String _stateLabel(String state) {
+  switch (state) {
+    case 'LIQUID': return 'жидкий препарат';
+    case 'SOLID': return 'твёрдый препарат';
+    case 'TABLET': return 'таблетки';
+    default: return state;
+  }
+}
 
   @override
   Widget build(BuildContext context) {
@@ -182,8 +301,18 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
           children: [
             TextFormField(
               controller: _nameCtrl,
-              decoration: const InputDecoration(labelText: 'Название *', border: OutlineInputBorder()),
+              focusNode: _nameFocus,
+              decoration: InputDecoration(
+                labelText: 'Название *',
+                helperText: _nameHelperText(),
+                errorText: _nameError,
+                border: const OutlineInputBorder(),
+              ),
               validator: (v) => v == null || v.trim().isEmpty ? 'Обязательное поле' : null,
+              onChanged: (_) {
+                _checkNameDuplicate();
+                setState(() {});
+              },
             ),
             const SizedBox(height: 16),
             
@@ -233,17 +362,29 @@ class _ProductFormScreenState extends State<ProductFormScreen> {
                   flex: 2,
                   child: TextFormField(
                     controller: _rateValueCtrl,
+                    validator: (v) {
+                      if (v == null || v.trim().isEmpty) return null; // поле необязательное
+                      final cleaned = DataNormalizer.stripUnitsFromRate(v);
+                      if (cleaned == null || !DataNormalizer.isValidRateString(cleaned)) {
+                        return 'Норма должна быть числом или диапазоном';
+                      }
+                      return null;
+                    },
                     decoration: const InputDecoration(labelText: 'Норма расхода', border: OutlineInputBorder(), hintText: '0,5-1,0'),
+                    onChanged: (_) => setState(() {}),
                   ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
                   flex: 1,
-                  child: DropdownButtonFormField<String>(
-                    value: _rateUnit,
+                  child: DropdownButtonFormField<String?>(
+                    initialValue: _rateUnit,
                     decoration: const InputDecoration(border: OutlineInputBorder(), contentPadding: EdgeInsets.symmetric(horizontal: 8)),
-                    items: _rateUnits.map((u) => DropdownMenuItem(value: u, child: Text(u))).toList(),
-                    onChanged: (v) => setState(() => _rateUnit = v!),
+                    items: [
+                      const DropdownMenuItem<String?>(value: null, child: Text('—')),
+                      ..._rateUnits.map((u) => DropdownMenuItem<String?>(value: u, child: Text(u))),
+                    ],
+                    onChanged: (v) => setState(() => _rateUnit = v),
                   ),
                 ),
               ],

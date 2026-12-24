@@ -10,6 +10,7 @@ import 'catalog_screen.dart';
 import '../models/product.dart';
 import 'product_form_screen.dart';
 import '../utils/app_logger.dart';
+import '../utils/money.dart';
 
 class OrderEditScreen extends StatefulWidget {
   final Order? order;
@@ -32,9 +33,12 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
 
   List<OrderItem> get currentItems => OrderManager.instance.activeOrder.value?.items ?? [];
 
-  // Карта актуальных цен из каталога (ID -> Цена)
-  Map<int, double> _catalogPrices = {};
-  Map<int, double> _catalogRates = {}; 
+   // Карта актуальных данных из каталога (ID -> значение)
+  Map<int, int> _catalogPriceCents = {};
+  Map<int, double> _catalogRateMins = {};
+  Map<int, double> _catalogRateMaxs = {};
+  Map<int, String?> _catalogRateUnits = {};
+  Map<int, String> _catalogRateDisplays = {};
 
   @override
   void initState() {
@@ -62,15 +66,43 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
     _loadCatalogPrices();
   }
 
+  (double?, double?) _parseCatalogRateRange(String? consumptionRate) {
+    if (consumptionRate == null || consumptionRate.isEmpty) return (null, null);
+    final match = RegExp(r'(\d+[.,]?\d*)(?:\s*[-–—]\s*(\d+[.,]?\d*))?').firstMatch(consumptionRate);
+    if (match == null) return (null, null);
+    final minRate = double.tryParse(match.group(1)!.replaceAll(',', '.'));
+    final maxStr = match.group(2);
+    final maxRate = maxStr != null ? double.tryParse(maxStr.replaceAll(',', '.')) : minRate;
+    return (minRate, maxRate);
+  }
+
+  String _buildRateDisplay(Product p) {
+    final rate = p.consumptionRate ?? '';
+    final unit = p.rateUnit;
+    if (rate.isEmpty) return unit ?? '—';
+    return unit != null ? '$rate $unit' : rate;
+  }
+
   Future<void> _loadCatalogPrices() async {
     final products = await DatabaseHelper.instance.getAllProducts();
     if (mounted) {
       setState(() {
-        _catalogPrices = {
-          for (var p in products) if (p.id != null) p.id!: p.price ?? 0.0
+        _catalogPriceCents = {
+          for (var p in products) if (p.id != null) p.id!: p.priceCents ?? 0
         };
-        _catalogRates = { // <-- ДОБАВИТЬ
-          for (var p in products) if (p.id != null) p.id!: double.tryParse(p.consumptionRate?.replaceAll(',', '.') ?? '1.0') ?? 1.0
+        _catalogRateMins = {};
+        _catalogRateMaxs = {};
+        for (final p in products) {
+          if (p.id == null) continue;
+          final (minR, maxR) = _parseCatalogRateRange(p.consumptionRate);
+          if (minR != null) _catalogRateMins[p.id!] = minR;
+          if (maxR != null) _catalogRateMaxs[p.id!] = maxR;
+        }
+        _catalogRateUnits = {
+          for (var p in products) if (p.id != null) p.id!: p.rateUnit
+        };
+        _catalogRateDisplays = {
+          for (var p in products) if (p.id != null) p.id!: _buildRateDisplay(p)
         };
       });
     }
@@ -106,35 +138,54 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
 
     final oldName = item.productName;
 
-    // ProductFormScreen возвращает bool (true), а не ID
+    // Передаём в форму начальные данные из заказа: имя, цена, норма, единица
+    final initialProduct = Product(
+      name: oldName,
+      category: 'Другое',
+      priceCents: item.basePriceCents,
+      consumptionRate: item.rate > 0 ? item.rate.toString() : null,
+      rateUnit: item.rateUnit,
+      description: 'Добавлено из заказа',
+    );
+
     final newId = await Navigator.push<int>(
       context,
       MaterialPageRoute(
-        builder: (context) => ProductFormScreen(
-          product: Product(
-            name: oldName,
-            category: 'Другое',
-            price: item.basePrice,
-            description: 'Добавлено из заказа',
-          ),
-        ),
+        builder: (context) => ProductFormScreen(product: initialProduct),
       ),
     );
 
     if (!mounted || newId == null) return;
 
     try {
-      // 1. Привязываем препарат ко всем заказам в БД по СТАРОМУ имени
-      await DatabaseHelper.instance.relinkOrderItems(oldName, newId);
+      // Получаем свежий Product из БД (пользователь мог изменить единицу в форме)
+      final allProducts = await DatabaseHelper.instance.getAllProducts();
+      final created = allProducts.where((p) => p.id == newId).firstOrNull;
 
-      // 2. Обновляем текущий заказ в памяти
+      // 1. Привязываем препарат ко всем заказам в БД по СТАРОМУ имени.
+      //    rate_unit / package_unit заполняются только если в заказе NULL / 'ед.'
+      await DatabaseHelper.instance.relinkOrderItems(
+        oldName,
+        newId,
+        newRateUnit: created?.rateUnit,
+        newPackageUnit: created?.derivePackageUnit(),
+      );
+
+      // 2. Обновляем текущий заказ в памяти из БД (уже с привязкой и заполненными единицами)
       final orders = await DatabaseHelper.instance.getAllOrders();
       if (!mounted) return;
-      
+
       final currentOrderId = OrderManager.instance.activeOrder.value?.id;
       if (currentOrderId != null) {
         final updatedOrder = orders.firstWhere((o) => o.id == currentOrderId);
         OrderManager.instance.setActiveOrder(updatedOrder);
+      }
+
+      // 3. Синхронизируем калькулятор, если он синхронизирован с заказом
+      if (OrderManager.instance.isSyncedWithCalculator.value) {
+        CalculatorManager.instance.syncWithOrderItems(
+          OrderManager.instance.activeOrder.value?.items ?? [],
+        );
       }
 
       setState(() {});
@@ -235,42 +286,22 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
         skippedNames.add(p.name);
       } else {
         double rate = 1.0;
-        String packageUnit = 'ед.';
-
-        // 1. Число из нормы
         if (p.consumptionRate != null && p.consumptionRate!.isNotEmpty) {
           final match = RegExp(r'(\d+[.,]?\d*)').firstMatch(p.consumptionRate!);
           if (match != null) {
             rate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
           }
-
-          // 2. Единица нормы — из consumptionRate
-          final unitMatch = RegExp(
-            r'(л/га|кг/га|г/га|мл/га|л/т|кг/т)',
-            caseSensitive: false,
-          ).firstMatch(p.consumptionRate!);
-          if (unitMatch != null) {
-            packageUnit = unitMatch.group(1)!.toLowerCase();
-          }
-        }
-
-        // 3. Fallback: если единица не найдена — берём из фасовки
-        if (packageUnit == 'ед.' && p.package != null && p.package!.isNotEmpty) {
-          final lower = p.package!.toLowerCase();
-          if (lower.contains('мл')) packageUnit = 'мл';
-          else if (lower.contains('кг')) packageUnit = 'кг';
-          else if (lower.contains('г')) packageUnit = 'г';
-          else if (lower.contains('л')) packageUnit = 'л';
         }
 
         newList.add(OrderItem(
           productId: p.id,
           productName: p.name,
-          basePrice: p.price ?? 0.0,
-          discountPercent: 0.0,
+          basePriceCents: p.priceCents ?? 0,
+          discountBp: 0,
           rate: rate,
+          rateUnit: p.rateUnit,
           area: 1.0,
-          packageUnit: packageUnit,
+          packageUnit: p.derivePackageUnit(),
         ));
       }
     }
@@ -500,47 +531,55 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
           ),
           const SizedBox(height: 12),
           
-          if (currentItems.isEmpty)
+                    if (currentItems.isEmpty)
             const Center(child: Text('Список препаратов пуст', style: TextStyle(color: Colors.grey)))
-          else 
-            ReorderableListView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              buildDefaultDragHandles: false,
-              itemCount: currentItems.length,
-              onReorder: (oldIndex, newIndex) {
-                OrderManager.instance.reorderItems(oldIndex, newIndex);
-                if (OrderManager.instance.isSyncedWithCalculator.value) {
-                  CalculatorManager.instance.syncWithOrderItems(OrderManager.instance.activeOrder.value!.items);
-                }
-              },
-              itemBuilder: (context, idx) {
-                var orderItem = currentItems[idx];
-                // ВАЖНО: Используем idx в ключе, чтобы избежать багов с фокусом при редактировании имени
-                return _OrderItemCard(
-                  key: ValueKey('${orderItem.productId ?? "unlinked"}_$idx'),
-                  item: orderItem,
-                  catalogPrice: orderItem.productId != null ? _catalogPrices[orderItem.productId] : null,
-                  catalogRate: orderItem.productId != null ? _catalogRates[orderItem.productId] : null,
-                  index: idx,
-                  isReorderMode: _isReorderMode,
-                  onLongPress: () => setState(() => _isReorderMode = true),
-                  onAddToCatalog: () => _handleAddToCatalog(orderItem), 
-                  onChanged: (updatedItem) {
-                    var newList = List<OrderItem>.from(currentItems);
-                    newList[idx] = updatedItem;
-                    OrderManager.instance.updateItems(newList);
+          else
+            ValueListenableBuilder<bool>(
+              valueListenable: OrderManager.instance.isSyncedWithCalculator,
+              builder: (context, isSynced, _) {
+                return ReorderableListView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  buildDefaultDragHandles: false,
+                  itemCount: currentItems.length,
+                  onReorder: (oldIndex, newIndex) {
+                    OrderManager.instance.reorderItems(oldIndex, newIndex);
                     if (OrderManager.instance.isSyncedWithCalculator.value) {
-                      CalculatorManager.instance.syncWithOrderItems(newList);
+                      CalculatorManager.instance.syncWithOrderItems(OrderManager.instance.activeOrder.value!.items);
                     }
                   },
-                  onDelete: () {
-                    var newList = List<OrderItem>.from(currentItems);
-                    newList.removeAt(idx);
-                    OrderManager.instance.updateItems(newList);
-                    if (OrderManager.instance.isSyncedWithCalculator.value) {
-                      CalculatorManager.instance.syncWithOrderItems(newList);
-                    }
+                  itemBuilder: (context, idx) {
+                    var orderItem = currentItems[idx];
+                    return _OrderItemCard(
+                      key: ValueKey('${orderItem.productId ?? "unlinked"}_$idx'),
+                      item: orderItem,
+                      isSynced: isSynced,
+                      catalogPriceCents: orderItem.productId != null ? _catalogPriceCents[orderItem.productId] : null,
+                      catalogRateMin: orderItem.productId != null ? _catalogRateMins[orderItem.productId] : null,
+                      catalogRateMax: orderItem.productId != null ? _catalogRateMaxs[orderItem.productId] : null,
+                      catalogRateUnit: orderItem.productId != null ? _catalogRateUnits[orderItem.productId] : null,
+                      catalogRateDisplay: orderItem.productId != null ? _catalogRateDisplays[orderItem.productId] : null,
+                      index: idx,
+                      isReorderMode: _isReorderMode,
+                      onLongPress: () => setState(() => _isReorderMode = true),
+                      onAddToCatalog: () => _handleAddToCatalog(orderItem),
+                      onChanged: (updatedItem) {
+                        var newList = List<OrderItem>.from(currentItems);
+                        newList[idx] = updatedItem;
+                        OrderManager.instance.updateItems(newList);
+                        if (OrderManager.instance.isSyncedWithCalculator.value) {
+                          CalculatorManager.instance.syncWithOrderItems(newList);
+                        }
+                      },
+                      onDelete: () {
+                        var newList = List<OrderItem>.from(currentItems);
+                        newList.removeAt(idx);
+                        OrderManager.instance.updateItems(newList);
+                        if (OrderManager.instance.isSyncedWithCalculator.value) {
+                          CalculatorManager.instance.syncWithOrderItems(newList);
+                        }
+                      },
+                    );
                   },
                 );
               },
@@ -559,9 +598,9 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
   }
 
   Widget _buildBottomPanel() {
-    double total = 0;
+    int totalCents = 0;
     for (var item in currentItems) {
-      total += item.totalPrice;
+      totalCents += item.totalPriceCents;
     }
     
     return Container(
@@ -572,7 +611,7 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             const Text('Итого к оплате:', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            Text('${total.toStringAsFixed(2)} ₽', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.green.shade700)),
+            Text('${Money.formatCents(totalCents)} ₽', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.green.shade700)),
           ],
         ),
       ),
@@ -587,10 +626,14 @@ class _OrderItemCard extends StatefulWidget {
   final VoidCallback onDelete;
   final int index;
   final bool isReorderMode;
+  final bool isSynced;
   final VoidCallback onLongPress;
   final VoidCallback? onAddToCatalog;
-  final double? catalogPrice; 
-  final double? catalogRate; 
+  final int? catalogPriceCents;
+  final double? catalogRateMin;
+  final double? catalogRateMax;
+  final String? catalogRateUnit;
+  final String? catalogRateDisplay;
 
   const _OrderItemCard({
     super.key,
@@ -599,10 +642,14 @@ class _OrderItemCard extends StatefulWidget {
     required this.onDelete,
     required this.index,
     required this.isReorderMode,
+    required this.isSynced,
     required this.onLongPress,
     this.onAddToCatalog,
-    required this.catalogPrice,
-    required this.catalogRate,
+    required this.catalogPriceCents,
+    required this.catalogRateMin,
+    required this.catalogRateMax,
+    required this.catalogRateUnit,
+    required this.catalogRateDisplay,
   });
 
   @override
@@ -627,9 +674,10 @@ class _OrderItemCardState extends State<_OrderItemCard> {
   // Флаг для переключателя цены
   bool _useCatalogData = false;
 
-  double? _originalPrice;
+  int? _originalPriceCents;
   double? _originalRate;
-  double? _originalDiscount;
+  int? _originalDiscountBp;
+  String? _originalRateUnit;
 
   @override
   void initState() {
@@ -637,11 +685,13 @@ class _OrderItemCardState extends State<_OrderItemCard> {
     _areaCtrl = TextEditingController(text: widget.item.area.toString().replaceAll('.', ','));
     _rateCtrl = TextEditingController(text: widget.item.rate.toString().replaceAll('.', ','));
     _volumeCtrl = TextEditingController(text: widget.item.requiredVolume.toStringAsFixed(2).replaceAll('.', ','));
-    _discountCtrl = TextEditingController(text: widget.item.discountPercent.toString().replaceAll('.', ','));
+    _discountCtrl = TextEditingController(text: Money.formatBp(widget.item.discountBp));
     _nameCtrl = TextEditingController(text: widget.item.productName);
-    _priceCtrl = TextEditingController(text: widget.item.basePrice.toStringAsFixed(2).replaceAll('.', ','));
+    _priceCtrl = TextEditingController(
+      text: widget.item.basePriceCents == 0 ? '' : Money.formatCents(widget.item.basePriceCents),
+    );
 
-    _originalPrice = widget.item.basePrice;
+    _originalPriceCents = widget.item.basePriceCents;
     _originalRate = widget.item.rate;
   }
   
@@ -653,17 +703,25 @@ class _OrderItemCardState extends State<_OrderItemCard> {
       final newText = widget.item.productName;
       if (_nameCtrl.text != newText) _nameCtrl.text = newText;
     }
-    if (!_priceFocus.hasFocus && oldWidget.item.basePrice != widget.item.basePrice) {
-      final newText = widget.item.basePrice.toStringAsFixed(2).replaceAll('.', ',');
+    if (!_priceFocus.hasFocus && oldWidget.item.basePriceCents != widget.item.basePriceCents) {
+      final newText = widget.item.basePriceCents == 0 ? '' : Money.formatCents(widget.item.basePriceCents);
       if (_priceCtrl.text != newText) _priceCtrl.text = newText;
     }
     if (!_rateFocus.hasFocus && oldWidget.item.rate != widget.item.rate) {
       final newText = widget.item.rate.toString().replaceAll('.', ',');
       if (_rateCtrl.text != newText) _rateCtrl.text = newText;
     }
-    if (!_discountFocus.hasFocus && oldWidget.item.discountPercent != widget.item.discountPercent) {
-      final newText = widget.item.discountPercent.toString().replaceAll('.', ',');
+    if (!_discountFocus.hasFocus && oldWidget.item.discountBp != widget.item.discountBp) {
+      final newText = Money.formatBp(widget.item.discountBp);
       if (_discountCtrl.text != newText) _discountCtrl.text = newText;
+    }
+    if (!_areaFocus.hasFocus && oldWidget.item.area != widget.item.area) {
+      final newText = widget.item.area.toString().replaceAll('.', ',');
+      if (_areaCtrl.text != newText) _areaCtrl.text = newText;
+    }
+    if (!_volumeFocus.hasFocus && oldWidget.item.requiredVolume != widget.item.requiredVolume) {
+      final newText = widget.item.requiredVolume.toStringAsFixed(2).replaceAll('.', ',');
+      if (_volumeCtrl.text != newText) _volumeCtrl.text = newText;
     }
   }
 
@@ -678,28 +736,38 @@ class _OrderItemCardState extends State<_OrderItemCard> {
   }
 
   void _toggleCatalogData() {
+    // Блокируем, только если в каталоге единица точно известна и отличается.
+    // Если catalogRateUnit == null (не загружено / в каталоге нет) — не блокируем.
+    if (!_useCatalogData &&
+        widget.catalogRateUnit != null &&
+        widget.catalogRateUnit != widget.item.rateUnit) {
+      _showUnitMismatchBlockDialog();
+      return;
+    }
     setState(() {
       if (_useCatalogData) {
-        // Возврат к данным заказа
         widget.onChanged(widget.item.copyWith(
-          basePrice: _originalPrice ?? widget.item.basePrice,
+          basePriceCents: _originalPriceCents ?? widget.item.basePriceCents,
           rate: _originalRate ?? widget.item.rate,
-          discountPercent: _originalDiscount ?? widget.item.discountPercent,
+          rateUnit: _originalRateUnit ?? widget.item.rateUnit,
+          discountBp: _originalDiscountBp ?? widget.item.discountBp,
         ));
         _useCatalogData = false;
-        _originalPrice = null;
+        _originalPriceCents = null;
         _originalRate = null;
-        _originalDiscount = null;
+        _originalRateUnit = null;
+        _originalDiscountBp = null;
       } else {
-        // Переключение на данные каталога
-        _originalPrice = widget.item.basePrice;
+        _originalPriceCents = widget.item.basePriceCents;
         _originalRate = widget.item.rate;
-        _originalDiscount = widget.item.discountPercent;
-        
+        _originalRateUnit = widget.item.rateUnit;
+        _originalDiscountBp = widget.item.discountBp;
+
         widget.onChanged(widget.item.copyWith(
-          basePrice: widget.catalogPrice ?? widget.item.basePrice,
-          rate: widget.catalogRate ?? widget.item.rate,
-          discountPercent: 0, // <-- СБРОС скидки при использовании каталога
+          basePriceCents: widget.catalogPriceCents ?? widget.item.basePriceCents,
+          rate: widget.catalogRateMin ?? widget.item.rate,
+          rateUnit: widget.catalogRateUnit ?? widget.item.rateUnit,
+          discountBp: 0,
         ));
         _useCatalogData = true;
       }
@@ -742,18 +810,42 @@ class _OrderItemCardState extends State<_OrderItemCard> {
     @override
   Widget build(BuildContext context) {
     final bool isUnlinked = widget.item.productId == null;
-    final double discountedPrice = widget.item.discountedPrice;
-    final double totalCost = widget.item.totalPrice;
     final bool isLinked = widget.item.productId != null;
-    
-    // Несовпадения с каталогом
-    final bool priceMismatch = isLinked && widget.catalogPrice != null &&
-        (widget.catalogPrice! - widget.item.basePrice).abs() > 0.01;
-    final bool rateMismatch = isLinked && widget.catalogRate != null &&
-        (widget.catalogRate! - widget.item.rate).abs() > 0.01;
+    final bool priceEditable = isUnlinked ||
+        widget.catalogPriceCents == null ||
+        widget.catalogPriceCents == 0;
 
-    // Кнопка переключателя нужна, если есть расхождение или уже переключено
-    final bool showToggle = isLinked && (priceMismatch || rateMismatch || _useCatalogData);
+    // Несовпадения с каталогом
+    final bool priceMismatch = isLinked && widget.catalogPriceCents != null &&
+        widget.catalogPriceCents != widget.item.basePriceCents;
+    final bool rateUnitMismatch = isLinked && widget.catalogRateUnit != widget.item.rateUnit;
+
+    bool rateMismatch = false;
+    if (isLinked && !rateUnitMismatch) {
+      final userRate = widget.item.rate;
+      if (widget.catalogRateMin != null) {
+        // В каталоге норма есть
+        if (userRate <= 0) {
+          rateMismatch = true; // пользователь стёр
+        } else {
+          const tol = 0.01;
+          final minR = widget.catalogRateMin!;
+          final maxR = widget.catalogRateMax ?? minR;
+          if (userRate < minR - tol || userRate > maxR + tol) rateMismatch = true;
+        }
+      } else {
+        // В каталоге нормы нет, а в заказе есть — расхождение
+        if (userRate > 0) rateMismatch = true;
+      }
+    }
+
+    final bool blocked = isLinked && rateUnitMismatch && !widget.isSynced;
+    final bool showToggle = isLinked && (priceMismatch || rateMismatch || rateUnitMismatch || _useCatalogData);
+
+    // Части единицы нормы для подписей
+    final String? rateUnit = widget.item.rateUnit;
+    final String rateNum = rateUnit?.split('/').first ?? widget.item.packageUnit;
+    final String rateDen = rateUnit?.split('/').last ?? 'га';
 
     return GestureDetector(
       onLongPress: widget.onLongPress,
@@ -815,24 +907,59 @@ class _OrderItemCardState extends State<_OrderItemCard> {
               const Divider(),
               
               // === СТРОКА ЦЕНЫ / СКИДКИ ===
-              if (isUnlinked) ...[
-                // Непривязанный — поле ввода цены
-                SizedBox(
-                  width: 120,
-                  child: TextFormField(
-                    controller: _priceCtrl,
-                    focusNode: _priceFocus, 
-                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-                    decoration: const InputDecoration(labelText: 'Цена, ₽', isDense: true),
-                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                    onChanged: (v) {
-                      final price = double.tryParse(v.replaceAll(',', '.')) ?? 0.0;
-                      widget.onChanged(widget.item.copyWith(basePrice: price));
-                    },
-                  ),
+              if (priceEditable) ...[
+                Row(
+                  children: [
+                    if (showToggle) ...[
+                      _buildSourceChip(),
+                      const SizedBox(width: 6),
+                    ],
+                    SizedBox(
+                      width: 120,
+                      child: TextFormField(
+                        controller: _priceCtrl,
+                        focusNode: _priceFocus,
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                        decoration: const InputDecoration(labelText: 'Цена, ₽', isDense: true),
+                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        onChanged: (v) {
+                          final cents = Money.parseCents(v) ?? 0;
+                          if (_useCatalogData) _resetCatalogFlag();
+                          widget.onChanged(widget.item.copyWith(basePriceCents: cents));
+                        },
+                      ),
+                    ),
+                    if (showToggle)
+                      IconButton(
+                        icon: Icon(
+                          _useCatalogData ? Icons.undo : Icons.sync, 
+                          color: Colors.orange, 
+                          size: 20,
+                        ),
+                        tooltip: _useCatalogData 
+                            ? 'Вернуть цену и норму из заказа' 
+                            : 'Взять цену и норму из каталога',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _toggleCatalogData,
+                      ),
+                    if (rateMismatch || rateUnitMismatch)
+                      IconButton(
+                        icon: const Icon(Icons.help_outline, color: Colors.orange, size: 18),
+                        tooltip: 'Пояснение по норме',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                        onPressed: () {
+                          if (rateUnitMismatch) {
+                            _showUnitMismatchBlockDialog();
+                          } else {
+                            _showRateMismatchDialog();
+                          }
+                        },
+                      ),
+                  ],
                 ),
               ] else ...[
-                // Привязанный — цена + чип источника + переключатель
                 Row(
                   children: [
                     if (showToggle) ...[
@@ -840,23 +967,23 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                       const SizedBox(width: 6),
                     ],
                     Text(
-                      '${widget.item.basePrice.toStringAsFixed(2)} ₽',
+                      '${Money.formatCents(widget.item.basePriceCents)} ₽',
                       style: TextStyle(
                         fontSize: 14, 
                         fontWeight: FontWeight.bold,
                         color: _useCatalogData ? Colors.green.shade800 : Colors.black,
                       ),
                     ),
-                    if (widget.item.discountPercent.abs() > 0.01)
+                    if (widget.item.discountBp != 0)
                       Padding(
                         padding: const EdgeInsets.only(left: 6),
                         child: Text(
-                          widget.item.discountPercent > 0
-                              ? '−${widget.item.discountPercent.toStringAsFixed(1)}%'
-                              : '+${(-widget.item.discountPercent).toStringAsFixed(1)}%',
+                          widget.item.discountBp > 0
+                              ? '−${Money.formatBp(widget.item.discountBp)}%'
+                              : '+${Money.formatBp(-widget.item.discountBp)}%',
                           style: TextStyle(
                             fontSize: 13, 
-                            color: widget.item.discountPercent > 0 ? Colors.red : Colors.orange.shade800,
+                            color: widget.item.discountBp > 0 ? Colors.red : Colors.orange.shade800,
                           ),
                         ),
                       ),
@@ -873,6 +1000,21 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                         visualDensity: VisualDensity.compact,
                         onPressed: _toggleCatalogData,
                       ),
+                    if (rateMismatch || rateUnitMismatch)
+                      IconButton(
+                        icon: const Icon(Icons.help_outline, color: Colors.orange, size: 18),
+                        tooltip: 'Пояснение по норме',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                        onPressed: () {
+                          if (rateUnitMismatch) {
+                            _showUnitMismatchBlockDialog();
+                          } else {
+                            _showRateMismatchDialog();
+                          }
+                        },
+                      ),
                   ],
                 ),
               ],
@@ -881,7 +1023,7 @@ class _OrderItemCardState extends State<_OrderItemCard> {
               
               // === СТРОКА "ИТОГО" ===
               Text(
-                'Итого: ${discountedPrice.toStringAsFixed(2)} ₽',
+                'Итого: ${Money.formatCents(widget.item.discountedPriceCents)} ₽',
                 style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.blue),
               ),
 
@@ -894,7 +1036,8 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                     child: TextFormField(
                       controller: _areaCtrl,
                       focusNode: _areaFocus,
-                      decoration: const InputDecoration(labelText: 'Площадь, га', isDense: true, border: OutlineInputBorder()),
+                      enabled: !blocked,
+                      decoration: InputDecoration(labelText: 'Площадь, $rateDen', isDense: true, border: const OutlineInputBorder()),
                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
                       onChanged: (val) {
                         final newArea = double.tryParse(val.replaceAll(',', '.')) ?? 0.0;
@@ -908,7 +1051,29 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                     child: TextFormField(
                       controller: _rateCtrl,
                       focusNode: _rateFocus,
-                      decoration: const InputDecoration(labelText: 'Норма, на га', isDense: true, border: OutlineInputBorder()),
+                      enabled: !blocked,
+                      decoration: InputDecoration(
+                        labelText: 'Норма',
+                        suffixText: rateUnit ?? '',
+                        suffixStyle: const TextStyle(fontSize: 12, color: Colors.grey),
+                        isDense: true,
+                        border: const OutlineInputBorder(),
+                        enabledBorder: (rateMismatch || rateUnitMismatch)
+                            ? const OutlineInputBorder(
+                                borderSide: BorderSide(color: Colors.orange, width: 2),
+                              )
+                            : null,
+                        disabledBorder: (rateMismatch || rateUnitMismatch)
+                            ? const OutlineInputBorder(
+                                borderSide: BorderSide(color: Colors.orange, width: 2),
+                              )
+                            : null,
+                        focusedBorder: (rateMismatch || rateUnitMismatch)
+                            ? const OutlineInputBorder(
+                                borderSide: BorderSide(color: Colors.orange, width: 2),
+                              )
+                            : null,
+                      ),
                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
                       onChanged: (val) {
                         final newRate = double.tryParse(val.replaceAll(',', '.')) ?? 0.0;
@@ -922,7 +1087,14 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                     child: TextFormField(
                       controller: _volumeCtrl,
                       focusNode: _volumeFocus,
-                      decoration: InputDecoration(labelText: 'Требуется, ${widget.item.packageUnit}', isDense: true, border: const OutlineInputBorder()),
+                      enabled: !blocked,
+                      decoration: InputDecoration(
+                        labelText: 'Требуется',
+                        suffixText: rateNum,
+                        suffixStyle: const TextStyle(fontSize: 12, color: Colors.grey),
+                        isDense: true,
+                        border: const OutlineInputBorder(),
+                      ),
                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
                       onChanged: (val) {
                         final newVolume = double.tryParse(val.replaceAll(',', '.')) ?? 0.0;
@@ -946,12 +1118,13 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                     child: TextFormField(
                       controller: _discountCtrl,
                       focusNode: _discountFocus,
+                      enabled: !blocked,
                       decoration: const InputDecoration(labelText: 'Скидка, %', isDense: true, border: OutlineInputBorder()),
                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
                       onChanged: (val) {
-                        final newDiscount = double.tryParse(val.replaceAll(',', '.')) ?? 0.0;
+                        final bp = Money.parseBp(val) ?? 0;
                         if (_useCatalogData) _resetCatalogFlag();
-                        widget.onChanged(widget.item.copyWith(discountPercent: newDiscount));
+                        widget.onChanged(widget.item.copyWith(discountBp: bp));
                       },
                     ),
                   ),
@@ -967,7 +1140,7 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                       ),
                       child: Center(
                         child: Text(
-                          '${totalCost.toStringAsFixed(2)} ₽',
+                          '${Money.formatCents(widget.item.totalPriceCents)} ₽',
                           style: TextStyle(fontWeight: FontWeight.bold, color: isUnlinked ? Colors.orange.shade900 : Colors.green, fontSize: 16),
                         ),
                       ),
@@ -975,6 +1148,17 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                   ),
                 ],
               ),
+              if (blocked) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: const [
+                    Icon(Icons.info_outline, size: 14, color: Colors.orange),
+                    SizedBox(width: 4),
+                    Text('Используйте калькулятор.',
+                        style: TextStyle(fontSize: 12, color: Colors.orange)),
+                  ],
+                ),
+              ],
             ],
           ),
         ),
@@ -986,9 +1170,126 @@ class _OrderItemCardState extends State<_OrderItemCard> {
   void _resetCatalogFlag() {
     setState(() {
       _useCatalogData = false;
-      _originalPrice = null;
+      _originalPriceCents = null;
       _originalRate = null;
-      _originalDiscount = null;
+      _originalRateUnit = null;
+      _originalDiscountBp = null;
     });
   }
+
+  void _showRateMismatchDialog() {
+    final isLinked = widget.item.productId != null;
+    final bool priceMismatch = isLinked && widget.catalogPriceCents != null &&
+        widget.catalogPriceCents != widget.item.basePriceCents;
+    final bool rateUnitMismatch = isLinked && widget.catalogRateUnit != widget.item.rateUnit;
+
+    bool rateMismatch = false;
+    if (isLinked && !rateUnitMismatch) {
+      final userRate = widget.item.rate;
+      if (widget.catalogRateMin != null) {
+        if (userRate <= 0) {
+          rateMismatch = true;
+        } else {
+          const tol = 0.01;
+          final minR = widget.catalogRateMin!;
+          final maxR = widget.catalogRateMax ?? minR;
+          if (userRate < minR - tol || userRate > maxR + tol) rateMismatch = true;
+        }
+      } else {
+        if (userRate > 0) rateMismatch = true;
+      }
+    }
+
+    final itemRate = '${widget.item.rate} ${widget.item.rateUnit ?? ''}'.trim();
+    final rows = <Widget>[];
+    if (priceMismatch) {
+      rows.add(Text('Цена (прайс): в каталоге ${Money.formatCents(widget.catalogPriceCents)} ₽, '
+          'в заказе ${Money.formatCents(widget.item.basePriceCents)} ₽'));
+      rows.add(const SizedBox(height: 4));
+    }
+    if (rateMismatch) {
+      rows.add(Text('Норма: в каталоге ${widget.catalogRateDisplay ?? "—"}, в заказе $itemRate'));
+      rows.add(const SizedBox(height: 4));
+    }
+    if (rateUnitMismatch) {
+      rows.add(Text(
+        'Единицы нормы: в каталоге ${widget.catalogRateUnit ?? "—"}, '
+        'в заказе ${widget.item.rateUnit ?? "—"}',
+      ));
+    }
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Несоответствия с каталогом', style: TextStyle(fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ...rows,
+            if (rateUnitMismatch) ...[
+              const SizedBox(height: 12),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: const [
+                  Icon(Icons.help_outline, color: Colors.orange, size: 16),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Применить норму из каталога нельзя: единицы измерения различаются. '
+                      'Используйте калькулятор для смены единиц — там работает пересчёт.',
+                      style: TextStyle(fontSize: 12, color: Colors.black87),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Закрыть')),
+        ],
+      ),
+    );
+  }
+
+  void _showUnitMismatchBlockDialog() {
+    final itemRate = '${widget.item.rate} ${widget.item.rateUnit ?? ''}'.trim();
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Единицы нормы не совпадают', style: TextStyle(fontSize: 16)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('В каталоге: ${widget.catalogRateDisplay ?? "—"}'),
+            const SizedBox(height: 4),
+            Text('В заказе: $itemRate'),
+            const SizedBox(height: 12),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: const [
+                Icon(Icons.help_outline, color: Colors.orange, size: 16),
+                SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Применить норму из каталога нельзя: единицы измерения различаются, '
+                    'а площадь/объём в заказе нельзя корректно пересчитать автоматически. '
+                    'Используйте калькулятор для смены единиц — там работает пересчёт.',
+                    style: TextStyle(fontSize: 12, color: Colors.black87),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Понятно')),
+        ],
+      ),
+    );
+  }
+
+
 }

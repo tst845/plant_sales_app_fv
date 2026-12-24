@@ -1,5 +1,5 @@
 // lib/main.dart
-import 'package:sqflite_sqlcipher/sqflite.dart';
+// import 'package:sqflite_sqlcipher/sqflite.dart';
 import 'dart:async';
 import 'dart:io';      
 import 'dart:ui';                    
@@ -24,8 +24,6 @@ import 'services/file_format_detector.dart';
 import 'services/order_import_service.dart';
 import 'services/share_intent_service.dart';
 import 'widgets/import_wizard_dialog.dart';
-
-import 'services/file_format_detector.dart';
 import 'screens/need_import_handler.dart'; 
 
 final ValueNotifier<int> mainScreenTabNotifier = ValueNotifier<int>(0);

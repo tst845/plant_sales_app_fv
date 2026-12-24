@@ -1,15 +1,20 @@
 // lib/services/import_service.dart
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:excel/excel.dart' hide Border;
+import 'package:sqflite_sqlcipher/sqflite.dart' show DatabaseException;
+// import 'package:excel/excel.dart' hide Border;
+import 'package:excel_plus/excel_plus.dart' hide Border;
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../database/database_helper.dart';
+import '../constants/units.dart';
 import '../models/product.dart';
 import '../models/import_state.dart';
 import '../utils/data_normalizer.dart';
 import '../utils/app_logger.dart';
+import '../utils/formula_guard.dart';
+import '../utils/money.dart';
 
 class ImportService {
   
@@ -193,6 +198,13 @@ class ImportService {
         }
       }
     }
+    // Единица из заголовка колонки «Норма» (используется как fallback)
+    final rateColIdx = selectedColumns['rate'];
+    final defaultRateUnit = rateColIdx != null 
+        ? DataNormalizer.parseUnitFromColumnHeader(headerLabels[rateColIdx])
+        : null;
+
+
     return SheetConfig(
       sheetName: sheetName,
       format: hasCategoryCol ? 'catalog' : 'pricelist',
@@ -205,20 +217,23 @@ class ImportService {
       selectedColumns: selectedColumns,
       headerRowIndex: headerRowIndex,
       dataRows: dataRows,
+      defaultRateUnit: defaultRateUnit,
     );
   }
 
   // === 2. ПАРСИНГ ЛИСТА ===
-  static List<Product> parseSheet(
+  static Future<List<ParsedRow>> parseSheet(
     SheetConfig config,
     SheetStats stats, {
     required List<String> knownCultures,
     required List<String> knownDiseases,
     required List<String> knownActiveIngredients,
     required bool ignoreEmptyCells,
-  }) {
+    bool readFormulas = true,
+    Set<String> clearFormulaCells = const {},
+  }) async {
 
-    final List<Product> products = [];
+    final List<ParsedRow> products = [];
     final int nameIdx = config.selectedColumns['name'] ?? -1;
     if (nameIdx == -1) return products;
 
@@ -235,11 +250,30 @@ class ImportService {
 
     String currentCategory = config.fallbackCategory;
 
+    DateTime lastYield = DateTime.now();
     for (int i = 0; i < config.dataRows.length; i++) {
+      // Даём Flutter перерисовать кадр (спиннер), если прошло >= 8 мс
+      // (полкадра при 60 fps). Проверка дешёвая, выполняется каждую строку.
+      final now = DateTime.now();
+      if (now.difference(lastYield).inMilliseconds >= 8) {
+        await Future.delayed(Duration.zero);
+        lastYield = DateTime.now();
+      }
       final row = config.dataRows[i];
       if (row.isEmpty) continue;
 
-      String getCell(int idx) => (idx != -1 && idx < row.length) ? (row[idx]?.value?.toString().trim() ?? '') : '';
+      String getCell(int idx) {
+        if (idx == -1 || idx >= row.length) return '';
+        final v = FormulaGuard.readCellText(
+          row[idx],
+          readFormulas: readFormulas,
+          clearCells: clearFormulaCells,
+          sheetName: config.sheetName,
+          rowIndex: i,
+          colIndex: idx,
+        );
+        return v?.trim() ?? '';
+      }
 
       /// 1. Проверяем на строку-разделитель (только если колонки "Категория" нет)
       if (config.categorySource != CategorySource.column) {
@@ -251,15 +285,18 @@ class ImportService {
       }
 
       // 2. Парсим препарат
-      final name = getCell(nameIdx);
-      if (name.isEmpty) continue; // Название обязательно всегда
+      final rawName = getCell(nameIdx);
+      if (rawName.isEmpty) continue;
+
+      // Нормализация имени: схлопнуть пробелы, первая буква — заглавная
+      final name = DataNormalizer.normalizeProductNameDisplay(rawName);
 
       // Пропускаем очевидный мусор (итого, всего)
       final upperName = name.toUpperCase();
       if (upperName.startsWith('ИТОГО') || upperName.startsWith('ВСЕГО')) continue;
 
       stats.totalRows++;
-
+     
       // Нормализуем категорию (приводим к единственному числу и исправляем опечатки)
       // Сохраняем «сырой» тип, нормализация произойдёт на шаге «Типы»
       final category = getCell(categoryIdx);
@@ -272,17 +309,28 @@ class ImportService {
       final description = getCell(descIdx);
       final unitStr = getCell(unitIdx);
 
-      // Нормализация
-      double? price;
+
+      // Нормализация цены
+      int? priceCents;
+      final rowProblems = <ReadProblem>[];
+      bool hasProblem = false;
+
       if (priceStr.isNotEmpty) {
-        price = double.tryParse(priceStr.replaceAll(',', '.').replaceAll(RegExp(r'[^\d.]'), ''));
-        if (price == null) {
-          stats.skipped++;
-          stats.skippedDetails.add({'row': i+1, 'name': name, 'reason': 'Некорректная цена'});
-          continue;
+        final cleaned = priceStr.replaceAll(',', '.').replaceAll(RegExp(r'[^\d.]'), '');
+        priceCents = Money.parseCents(cleaned);
+        if (priceCents == null) {
+          rowProblems.add(ReadProblem(
+            sheetName: config.sheetName,
+            rowIndex: i + 1,
+            productName: name,
+            field: 'price',
+            rawValue: priceStr,
+            reason: 'цена',
+          ));
+          hasProblem = true;
         }
       } else if (!ignoreEmptyCells) {
-         price = null; // Затрем цену в БД, если разрешено
+        priceCents = null;
       }
 
       List<String> cultures = [];
@@ -343,25 +391,112 @@ class ImportService {
           }
         }
       }
-
-
-      // --- Сборка нормы расхода с учётом колонки единиц ---
-      String finalRate = rateStr;
-      if (rateStr.isNotEmpty && unitStr.isNotEmpty) {
-        // Проверяем, есть ли уже буквы/слэш в норме (значит, единица уже есть)
-        final hasFullUnitInRate = RegExp(
-          r'/\s*(га|т|кг|л|шт)\b',
-          caseSensitive: false,
-        ).hasMatch(rateStr);
-
-        if (!hasFullUnitInRate) {
-          if (unitStr.contains('/')) {
-            finalRate = '$rateStr $unitStr';
-          } else {
-            finalRate = '$rateStr $unitStr/га';
-          }
+      // Валидация состава: название ДВ должно содержать буквы,
+      // единица измерения ДВ должна быть в допустимом списке (пустая — ок).
+      for (final ai in parsedAIs) {
+        if (!DataNormalizer.hasLetters(ai.name)) {
+          rowProblems.add(ReadProblem(
+            sheetName: config.sheetName,
+            rowIndex: i + 1,
+            productName: name,
+            field: 'composition',
+            rawValue: '${ai.name} ${ai.concentration ?? ''} ${ai.unit}'.trim(),
+            reason: 'состав (название ДВ без букв)',
+          ));
+          hasProblem = true;
+        }
+        if (!DataNormalizer.isValidIngredientUnit(ai.unit)) {
+          rowProblems.add(ReadProblem(
+            sheetName: config.sheetName,
+            rowIndex: i + 1,
+            productName: name,
+            field: 'composition',
+            rawValue: '${ai.name} ${ai.concentration ?? ''} ${ai.unit}'.trim(),
+            reason: 'состав (единица измерения ДВ)',
+          ));
+          hasProblem = true;
         }
       }
+
+      // --- Сборка нормы расхода с учётом колонки единиц и заголовка ---
+      // Приоритет: inline (в ячейке нормы) → колонка «Ед. изм.» → заголовок колонки «Норма»
+      String? resolvedRateUnit;
+      
+      String? resolveUnit(String rawUnit) {
+        if (DataNormalizer.isAmbiguousUnit(rawUnit)) {
+          // «кг(л)/га» — пытаемся разрешить по контексту
+          return DataNormalizer.resolveAmbiguousUnit(
+            unit: rawUnit,
+            formulationType: DataNormalizer.inferFormulationType(name),
+            composition: composition,
+            package: package,
+          ) ?? rawUnit; // не удалось — оставляем сырую строку
+        }
+        final lower = rawUnit.toLowerCase().replaceAll(' ', '');
+        if (!lower.contains('/') && !UnitConstants.nonStandardUnits.contains(lower)) {
+          return DataNormalizer.normalizeRateUnit('$rawUnit/га');
+        }
+        return DataNormalizer.normalizeRateUnit(rawUnit) ?? rawUnit;
+      }
+
+      // 1. Явная единица в ячейке нормы
+      final inlineUnit = DataNormalizer.extractRateUnit(rateStr);
+      if (inlineUnit != null && inlineUnit.isNotEmpty) {
+        resolvedRateUnit = inlineUnit;
+      }
+      // 2. Колонка «Ед. изм.»
+      if (resolvedRateUnit == null && unitStr.isNotEmpty) {
+        resolvedRateUnit = resolveUnit(unitStr);
+      }
+      // 3. Заголовок колонки «Норма»
+      if (resolvedRateUnit == null && config.defaultRateUnit != null && config.defaultRateUnit!.isNotEmpty) {
+        resolvedRateUnit = resolveUnit(config.defaultRateUnit!);
+        stats.usedHeaderDefaultUnit++;
+      }
+
+      // Собираем consumption_rate (строку с единицей, если её ещё нет)
+      // consumption_rate теперь хранится без единицы (единица — в rate_unit)
+      // Валидация нормы (число/диапазон) и единицы нормы
+      String? finalRate;
+      if (rateStr.isNotEmpty) {
+        final cleaned = DataNormalizer.stripUnitsFromRate(rateStr);
+        if (!DataNormalizer.isValidRateString(cleaned)) {
+          rowProblems.add(ReadProblem(
+            sheetName: config.sheetName,
+            rowIndex: i + 1,
+            productName: name,
+            field: 'rate',
+            rawValue: rateStr,
+            reason: 'норма (не число/диапазон)',
+          ));
+          hasProblem = true;
+          finalRate = null;
+        } else {
+          finalRate = cleaned;
+        }
+      }
+
+      if (finalRate != null && resolvedRateUnit != null && resolvedRateUnit.isNotEmpty) {
+        if (!DataNormalizer.isValidRateUnit(resolvedRateUnit)) {
+          rowProblems.add(ReadProblem(
+            sheetName: config.sheetName,
+            rowIndex: i + 1,
+            productName: name,
+            field: 'rate_unit',
+            rawValue: resolvedRateUnit,
+            reason: 'единица нормы',
+          ));
+          hasProblem = true;
+          resolvedRateUnit = null;
+        }
+      }
+
+      // Определяем препаративную форму: реальная ПФ из названия → по составу → по единице нормы
+      final formType = DataNormalizer.inferFormulationOrState(
+        name: name,
+        composition: composition,
+        rateUnit: resolvedRateUnit,
+      );
 
       // --- Сборка фасовки с учётом колонки единиц ---
       String finalPackage = package;
@@ -377,23 +512,34 @@ class ImportService {
         }
       }
 
-      products.add(Product(
+      final effectiveCategory = category.isNotEmpty ? category : currentCategory;
+
+      final finalProduct = Product(
         name: name,
-        category: category,
+        category: effectiveCategory,
+        formulationType: formType,
         composition: composition.isNotEmpty ? composition : null,
         manufacturer: manufacturer.isNotEmpty ? manufacturer : null,
         package: finalPackage.isNotEmpty ? finalPackage : null,
-        consumptionRate: finalRate.isNotEmpty ? finalRate : null,
-        rateUnit: finalRate.isNotEmpty 
-            ? DataNormalizer.extractRateUnit(finalRate) 
-            : null,  
-        price: price,
+        consumptionRate: finalRate,
+        rateUnit: finalRate != null ? resolvedRateUnit : null,
+        priceCents: priceCents,
         description: description.isNotEmpty ? description : null,
         cultures: cultures,
         diseases: diseases,
         activeIngredients: parsedAIs,
+      );
+
+      products.add(ParsedRow(
+        product: finalProduct,
+        problems: rowProblems,
+        sheetName: config.sheetName,
       ));
-      stats.accepted++;
+      if (rowProblems.isEmpty) {
+        stats.accepted++;
+      } else {
+        stats.skipped++;
+      }
     }
     return products;
   }
@@ -403,7 +549,7 @@ class ImportService {
     final Map<String, List<DuplicateVariant>> grouped = {};
     
     for (var p in products) {
-      final normName = p.name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+      final normName = DataNormalizer.normalizeProductNameKey(p.name);
       final sheetName = productToSheet[p] ?? 'Unknown'; 
       grouped.putIfAbsent(normName, () => []).add(
         DuplicateVariant(sheetName: sheetName, rowIndex: 0, product: p)
@@ -438,18 +584,21 @@ class ImportService {
       if (identical(variant, priorityVariant)) continue;
       var p = variant.product;
             
-      merged = Product(
-        id: merged.id,
-        name: merged.name,
+      merged = merged.copyWith(
         category: merged.category.isNotEmpty ? merged.category : p.category,
         composition: merged.composition ?? p.composition,
         manufacturer: merged.manufacturer ?? p.manufacturer,
         package: merged.package ?? p.package,
         consumptionRate: merged.consumptionRate ?? p.consumptionRate,
-        price: merged.price ?? p.price,
+        rateUnit: merged.rateUnit ?? p.rateUnit,
+        formulationType: merged.formulationType ?? p.formulationType,
+        priceCents: merged.priceCents ?? p.priceCents,
         description: merged.description ?? p.description,
         cultures: {...merged.cultures, ...p.cultures}.toList(),
         diseases: {...merged.diseases, ...p.diseases}.toList(),
+        activeIngredients: merged.activeIngredients.isNotEmpty
+            ? merged.activeIngredients
+            : p.activeIngredients,
       );
     }
     return merged;
@@ -458,11 +607,13 @@ class ImportService {
   // === 5. ЭКСПОРТ ДУБЛЕЙ ===
   static Future<void> exportDuplicatesToExcel(List<DuplicateGroup> duplicates) async {
     final excel = Excel.createExcel();
+    if (excel.sheets.containsKey('Sheet1')) excel.delete('Sheet1');
     final sheet = excel['Дубли'];
     
     sheet.appendRow([
       TextCellValue('ЛИСТ'), TextCellValue('Название'), TextCellValue('Тип'),
       TextCellValue('Состав'), TextCellValue('Описание'), TextCellValue('Норма'),
+      TextCellValue('Ед. изм. нормы'),
       TextCellValue('Фасовка'), TextCellValue('Цена'), TextCellValue('Производитель'),
       TextCellValue('Культуры'), TextCellValue('Болезни'),
     ]);
@@ -477,8 +628,9 @@ class ImportService {
           TextCellValue(p.composition ?? ''),
           TextCellValue(p.description ?? ''),
           TextCellValue(p.consumptionRate ?? ''),
+          TextCellValue(p.rateUnit ?? ''),
           TextCellValue(p.package ?? ''),
-          p.price != null ? DoubleCellValue(p.price!) : TextCellValue(''),
+          p.priceCents != null ? DoubleCellValue(p.priceCents! / 100.0) : TextCellValue(''),
           TextCellValue(p.manufacturer ?? ''),
           TextCellValue(p.cultures.join(', ')),
           TextCellValue(p.diseases.join(', ')),
@@ -505,6 +657,45 @@ class ImportService {
 
   }
 
+  /// Экспорт проблем чтения в Excel (лист «Проблемы»).
+  static Future<void> exportReadProblemsToExcel(List<ReadProblem> problems) async {
+    final excel = Excel.createExcel();
+    if (excel.sheets.containsKey('Sheet1')) excel.delete('Sheet1');
+    final sheet = excel['Проблемы'];
+
+    sheet.appendRow([
+      TextCellValue('Лист'),
+      TextCellValue('Строка'),
+      TextCellValue('Наименование'),
+      TextCellValue('Поле'),
+      TextCellValue('Значение в файле'),
+      TextCellValue('Что не прочитано'),
+    ]);
+
+    for (final p in problems) {
+      sheet.appendRow([
+        TextCellValue(p.sheetName),
+        IntCellValue(p.rowIndex),
+        TextCellValue(p.productName),
+        TextCellValue(p.field),
+        TextCellValue(p.rawValue),
+        TextCellValue(p.reason),
+      ]);
+    }
+
+    final bytes = excel.save();
+    if (bytes == null) return;
+    final uint8 = Uint8List.fromList(bytes);
+
+    await FilePicker.saveFile(
+      dialogTitle: 'Сохранить проблемы',
+      fileName: 'read_problems.xlsx',
+      bytes: uint8,
+      type: FileType.custom,
+      allowedExtensions: ['xlsx'],
+    );
+  }
+
   // === 6. ПРИМЕНЕНИЕ ИМПОРТА ===
   static Future<ImportResult> applyImport(ImportState state) async 
   { try{
@@ -517,16 +708,26 @@ class ImportService {
       List<String> errors = [];
 
       final allProducts = await db.getAllProducts();
-      final existingProductsMap = {
-        for (var prod in allProducts)
-          prod.name.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase(): prod
-      };
+      // Сортировка по id — при выборе "первой" byNorm-записи берём наименьший id
+      allProducts.sort((a, b) => (a.id ?? 0).compareTo(b.id ?? 0));
+
+      final existingByExact = <String, Product>{};
+      final existingByNorm = <String, Product>{};
+      for (final prod in allProducts) {
+        existingByExact[prod.name] = prod;
+        existingByNorm.putIfAbsent(
+          DataNormalizer.normalizeProductNameKey(prod.name),
+          () => prod,
+        );
+      }
+
+      int nameConflicts = 0;
 
 
       await database.transaction((txn) async {
         for (var p in state.parsedProducts) {
-          final normName = p.name.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
-          final existingProduct = existingProductsMap[normName];
+          final normName = DataNormalizer.normalizeProductNameKey(p.name);
+          final existingProduct = existingByExact[p.name] ?? existingByNorm[normName];
           final isExisting = existingProduct != null;
 
           // 1. Применяем маппинг типов из шага "Типы"
@@ -555,32 +756,43 @@ class ImportService {
             }
 
             final id = existingProduct.id!;
-
-            if (state.ignoreEmptyCells) {
-              final mergedProduct = Product(
-                id: id,
-                name: p.name,
-                // ИСПОЛЬЗУЕМ finalCategory, а не p.category
-                category: finalCategory.isNotEmpty ? finalCategory : existingProduct.category,
-                composition: p.composition ?? existingProduct.composition,
-                manufacturer: p.manufacturer ?? existingProduct.manufacturer,
-                package: p.package ?? existingProduct.package,
-                consumptionRate: p.consumptionRate ?? existingProduct.consumptionRate,
-                price: p.price ?? existingProduct.price,
-                description: p.description ?? existingProduct.description,
-                cultures: p.cultures.isNotEmpty ? p.cultures : existingProduct.cultures,
-                diseases: p.diseases.isNotEmpty ? p.diseases : existingProduct.diseases,
-                activeIngredients: p.activeIngredients.isNotEmpty ? p.activeIngredients : [],
-              );
-              await db.updateProductWithExecutor(mergedProduct, txn);
-              updated++;
-            } else {
-              // ❗ Заменяем category на finalCategory
-              await db.updateProductWithExecutor(
-                p.copyWith(id: id, category: finalCategory),
-                txn,
-              );
-              updated++;
+            try {
+              if (state.ignoreEmptyCells) {
+                final mergedProduct = existingProduct.copyWith(
+                  name: p.name,
+                  category: finalCategory.isNotEmpty ? finalCategory : existingProduct.category,
+                  composition: p.composition ?? existingProduct.composition,
+                  manufacturer: p.manufacturer ?? existingProduct.manufacturer,
+                  package: p.package ?? existingProduct.package,
+                  consumptionRate: p.consumptionRate ?? existingProduct.consumptionRate,
+                  rateUnit: (p.rateUnit != null && p.rateUnit!.isNotEmpty)
+                    ? p.rateUnit
+                    : existingProduct.rateUnit,
+                  formulationType: p.formulationType ?? existingProduct.formulationType,
+                  priceCents: p.priceCents ?? existingProduct.priceCents,
+                  description: p.description ?? existingProduct.description,
+                  cultures: p.cultures.isNotEmpty ? p.cultures : existingProduct.cultures,
+                  diseases: p.diseases.isNotEmpty ? p.diseases : existingProduct.diseases,
+                  activeIngredients: p.activeIngredients.isNotEmpty
+                    ? p.activeIngredients
+                    : existingProduct.activeIngredients,
+                );
+                await db.updateProductWithExecutor(mergedProduct, txn);
+                updated++;
+              } else {
+                await db.updateProductWithExecutor(
+                  p.copyWith(id: id, category: finalCategory),
+                  txn,
+                );
+                updated++;
+              }
+            } on DatabaseException catch (e) {
+              if (e.toString().contains('UNIQUE constraint')) {
+                nameConflicts++;
+                errors.add('${p.name}: конфликт имени в БД (препарат не обновлён)');
+              } else {
+                rethrow;
+              }
             }
           }
           // 4. Добавление нового
@@ -589,11 +801,21 @@ class ImportService {
               skipped++;
               continue;
             }
-            // ❗ Вставляем с finalCategory (чтобы работал маппинг типов)
             final productToInsert = p.copyWith(category: finalCategory);
-            final newId = await db.insertProductWithExecutor(productToInsert, txn);
-            added++;
-            existingProductsMap[normName] = productToInsert.copyWith(id: newId);
+            try {
+              final newId = await db.insertProductWithExecutor(productToInsert, txn);
+              added++;
+              final inserted = productToInsert.copyWith(id: newId);
+              existingByExact[inserted.name] = inserted;
+              existingByNorm.putIfAbsent(normName, () => inserted);
+            } on DatabaseException catch (e) {
+              if (e.toString().contains('UNIQUE constraint')) {
+                nameConflicts++;
+                errors.add('${p.name}: конфликт имени в БД (препарат не добавлен)');
+              } else {
+                rethrow;
+              }
+            }
           }
         }
       }).timeout(
@@ -607,12 +829,15 @@ class ImportService {
             );
       
       return ImportResult(
-        added: added, 
-        updated: updated, 
-        skipped: skipped, 
+        added: added,
+        updated: updated,
+        skipped: skipped,
         errors: errors,
         newCultures: state.sheetStats.values.fold(0, (sum, s) => sum + s.newCultures.length),
         newDiseases: state.sheetStats.values.fold(0, (sum, s) => sum + s.newDiseases.length),
+        ignoredProblems: state.ignoredProblemsCount,
+        savedWithEmpty: state.savedWithEmptyCount,
+        nameConflicts: nameConflicts,
       );
   } catch (e, st) {
     AppLogger().e(

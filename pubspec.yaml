@@ -45,7 +45,8 @@ dependencies:
   shared_preferences: ^2.5.6
 
   # Работа с Excel
-  excel: ^4.0.6
+  # excel: ^4.0.6
+  excel_plus: ^2.23.0
   # Для отправки файлов
   share_plus: ^13.3.1
 
@@ -58,14 +59,11 @@ dependencies:
   # image: ^4.3.0
 
   # импорт в приложение
-  receive_sharing_intent:
-    git:
-      url: https://github.com/KasemJaffer/receive_sharing_intent.git
-      # ref: 44e62733f2b52796681cf980a3a0e6dbbdd8c048   # коммит с исправлением JVM
-      ref: 2cea396843cd3ab1b5ec4334be4233864637874e
+  receive_sharing_intent: ^1.9.0
 
   # Добавление логирования ошибок
   logger: ^2.4.0
+
   
 
 dev_dependencies:

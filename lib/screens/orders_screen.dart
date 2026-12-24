@@ -4,7 +4,7 @@ import 'package:flutter/services.dart'; // Для HapticFeedback
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:excel/excel.dart' hide Border;
+// import 'package:excel/excel.dart' hide Border;
 import 'dart:io';
 import 'dart:typed_data';
 import '../models/order.dart';
@@ -18,6 +18,7 @@ import 'calculator_manager.dart';
 import 'need_collector_screen.dart';
 import 'need_mapping_screen.dart';
 import 'need_import_handler.dart';
+import '../services/export_service.dart';
 
 
 class OrdersScreen extends StatefulWidget {
@@ -128,6 +129,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
     bool incFinalPrice = true;
     bool incRate = true;
     bool incArea = true;
+    bool incRateUnit = true;
     bool incVolume = true;
     bool incTotal = true;
 
@@ -149,7 +151,14 @@ class _OrdersScreenState extends State<OrdersScreen> {
                   CheckboxListTile(title: const Text('Скидка, %'), value: incDiscount, onChanged: (v) => setModalState(() => incDiscount = v!), dense: true, contentPadding: EdgeInsets.zero),
                   CheckboxListTile(title: const Text('Цена'), value: incFinalPrice, onChanged: (v) => setModalState(() => incFinalPrice = v!), dense: true, contentPadding: EdgeInsets.zero),
                   CheckboxListTile(title: const Text('Норма расхода'), value: incRate, onChanged: (v) => setModalState(() => incRate = v!), dense: true, contentPadding: EdgeInsets.zero),
-                  CheckboxListTile(title: const Text('Площадь, га'), value: incArea, onChanged: (v) => setModalState(() => incArea = v!), dense: true, contentPadding: EdgeInsets.zero),
+                  CheckboxListTile(
+                    title: const Text('Ед. изм. нормы'),
+                    value: incRateUnit,
+                    onChanged: (v) => setModalState(() => incRateUnit = v!),
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                  CheckboxListTile(title: const Text('Площадь'), value: incArea, onChanged: (v) => setModalState(() => incArea = v!), dense: true, contentPadding: EdgeInsets.zero),
                   CheckboxListTile(title: const Text('Требуемый объем'), value: incVolume, onChanged: (v) => setModalState(() => incVolume = v!), dense: true, contentPadding: EdgeInsets.zero),
                   CheckboxListTile(title: const Text('Стоимость позиции'), value: incTotal, onChanged: (v) => setModalState(() => incTotal = v!), dense: true, contentPadding: EdgeInsets.zero),
                 ],
@@ -161,9 +170,11 @@ class _OrdersScreenState extends State<OrdersScreen> {
                 onPressed: () => Navigator.pop(ctx, {
                   'name': incName, 'basePrice': incBasePrice, 'discount': incDiscount,
                   'composition': incComposition,
-                  'finalPrice': incFinalPrice, 'rate': incRate, 'area': incArea,
+                  'finalPrice': incFinalPrice, 'rate': incRate,
+                  'rateUnit': incRateUnit,
+                  'area': incArea,
                   'volume': incVolume, 'total': incTotal,
-                }), 
+                }),
                 child: const Text('Продолжить')
               ),
             ],
@@ -349,76 +360,6 @@ class _OrdersScreenState extends State<OrdersScreen> {
     return compMap;
   }
 
-  // Генерация байтов Excel (для отправки и сохранения)
-  Uint8List _generateOrderExcelBytes(
-    Order order,
-    Map<String, bool> columns,
-    Map<int, String?> compositions, // <-- ВОТ ЭТОТ ПАРАМЕТР ПРОПУЩЕН У ВАС
-  ) {
-    final excel = Excel.createExcel();
-    final Sheet sheet = excel['Заказ'];
-    if (excel.sheets.containsKey('Sheet1')) excel.delete('Sheet1');
-
-    final dateStr = '${order.orderDate.day}.${order.orderDate.month}.${order.orderDate.year}';
-    sheet.appendRow([TextCellValue('Заказ №${order.id ?? "Черновик"}')]);
-    sheet.appendRow([TextCellValue('Клиент:'), TextCellValue(order.clientName)]);
-    sheet.appendRow([TextCellValue('Дата:'), TextCellValue(dateStr), TextCellValue('Статус:'), TextCellValue(order.status)]);
-    sheet.appendRow([TextCellValue('')]);
-
-    // Формируем заголовки
-    List<TextCellValue> headers = [];
-    if (columns['name']!) headers.add(TextCellValue('Наименование'));
-    if (columns['composition']!) headers.add(TextCellValue('Действующие вещества'));
-    if (columns['basePrice']!) headers.add(TextCellValue('Цена (прайс)'));
-    if (columns['discount']!) headers.add(TextCellValue('Скидка, %'));
-    if (columns['finalPrice']!) headers.add(TextCellValue('Цена'));
-    if (columns['rate']!) headers.add(TextCellValue('Норма расхода'));
-    if (columns['area']!) headers.add(TextCellValue('Площадь, га'));
-    if (columns['volume']!) headers.add(TextCellValue('Требуемый объем'));
-    if (columns['total']!) headers.add(TextCellValue('Стоимость'));
-
-    if (headers.isEmpty) throw Exception('Не выбрано ни одной колонки');
-    sheet.appendRow(headers);
-
-    // Заполняем строки
-    for (var item in order.items) {
-      List<CellValue?> rowData = [];
-      if (columns['name']!) rowData.add(TextCellValue(item.productName));
-      
-      if (columns['composition']!) {
-        String comp = '';
-        if (item.productId != null) {
-          comp = compositions[item.productId] ?? '';
-        }
-        rowData.add(TextCellValue(comp));
-      }
-
-      if (columns['basePrice']!) rowData.add(DoubleCellValue(item.basePrice));
-      if (columns['discount']!) rowData.add(DoubleCellValue(item.discountPercent));
-      if (columns['finalPrice']!) rowData.add(DoubleCellValue(item.discountedPrice));
-      if (columns['rate']!) rowData.add(DoubleCellValue(item.rate));
-      if (columns['area']!) rowData.add(DoubleCellValue(item.area));
-      if (columns['volume']!) rowData.add(TextCellValue('${item.requiredVolume.toStringAsFixed(2)} ${item.packageUnit}'));
-      if (columns['total']!) rowData.add(DoubleCellValue(item.totalPrice));
-      sheet.appendRow(rowData);
-    }
-
-    if (columns['total']!) {
-      List<CellValue?> totalRow = List.generate(headers.length - 1, (_) => TextCellValue(''));
-      totalRow.add(DoubleCellValue(order.totalAmount));
-      sheet.appendRow(totalRow);
-    }
-
-    if (order.notes != null && order.notes!.isNotEmpty) {
-      sheet.appendRow([TextCellValue('')]);
-      sheet.appendRow([TextCellValue('Примечание:'), TextCellValue(order.notes!)]);
-    }
-
-    final bytes = excel.save();
-    if (bytes == null) throw Exception('Ошибка генерации файла');
-    return Uint8List.fromList(bytes);
-  }
-
   // Отправка в мессенджер
   Future<void> _shareOrderToMessenger(Order order) async {
     final columns = await _showColumnsSelectionDialog();
@@ -426,7 +367,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
 
     try {
       final compMap = await _buildCompositionMap();
-      final bytes = _generateOrderExcelBytes(order, columns, compMap);
+      final bytes = ExportService.buildOrderExcel(order, columns, compMap);
 
       final tempDir = await getTemporaryDirectory();
       final dateStr = '${order.orderDate.day}.${order.orderDate.month}.${order.orderDate.year}';
@@ -595,7 +536,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
     );
   }
 
-    Widget _buildOrderCard(Order order, Order? activeOrder) {
+  Widget _buildOrderCard(Order order, Order? activeOrder) {
     final bool isDraft = order.id == null;
     final bool isActive = activeOrder != null && activeOrder.id == order.id;
     
@@ -720,10 +661,17 @@ class _OrdersScreenState extends State<OrdersScreen> {
                 ...order.items.map((item) => ListTile(
                       dense: true,
                       title: Text(item.productName),
-                      subtitle: Text(
-                        'Норма: ${item.rate} ${item.packageUnit}/га | Требуется: ${item.requiredVolume.toStringAsFixed(2)} ${item.packageUnit}',
-                        style: const TextStyle(fontSize: 12),
-                      ),
+                      subtitle: Builder(builder: (context) {
+                        final rateUnit = item.rateUnit;
+                        final rateNum = rateUnit?.split('/').first ?? item.packageUnit;
+                        final normDisplay = rateUnit != null
+                            ? '${item.rate} $rateUnit'
+                            : '${item.rate} ${item.packageUnit}/га';
+                        return Text(
+                          'Норма: $normDisplay | Требуется: ${item.requiredVolume.toStringAsFixed(2)} $rateNum',
+                          style: const TextStyle(fontSize: 12),
+                        );
+                      }),
                       trailing: Text(
                         '${item.totalPrice.toStringAsFixed(2)} ₽',
                         style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green),
@@ -1080,7 +1028,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
     );
   }
 
-  // Метод экспорта остается без изменений
+  // Метод экспорта 
   Future<void> _exportOrderToExcel(Order order) async {
     final columns = await _showColumnsSelectionDialog();
     if (columns == null) return;
@@ -1094,10 +1042,8 @@ class _OrdersScreenState extends State<OrdersScreen> {
     );
 
     try {
-      // ОДНА строка вместо длинного цикла
       final compMap = await _buildCompositionMap();
-      
-      final uint8Bytes = _generateOrderExcelBytes(order, columns, compMap);
+      final uint8Bytes = ExportService.buildOrderExcel(order, columns, compMap);
 
       if (mounted) Navigator.of(context, rootNavigator: true).pop();
 

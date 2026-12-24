@@ -1,5 +1,6 @@
 // lib/utils/data_normalizer.dart
 import '../database/database_helper.dart';
+import '../constants/units.dart';
 
 class DataNormalizer {
    
@@ -141,18 +142,60 @@ class DataNormalizer {
     );
   }
 
-  /// Нормализация нормы расхода (без изменений)
-  static String normalizeRate(String value, String unit) {
-    if (value.trim().isEmpty) return '';
-    String cleanVal = value.replaceAll('.', ',').replaceAll(RegExp(r'\s+'), ' ').trim();
-    // Удаляем все буквы, слэши и проценты — останутся только числа, точки, запятые, дефисы
-    cleanVal = cleanVal.replaceAll(RegExp(r'[а-яёa-z/%]', caseSensitive: false), '').trim();
-    // Схлопываем лишние пробелы (например, "0,5 / " → "0,5")
-    cleanVal = cleanVal.replaceAll(RegExp(r'\s+'), ' ').trim();
-    String cleanUnit = unit.trim().isEmpty ? 'л/га' : unit.trim();
-    return '$cleanVal $cleanUnit';
+  /// Убирает единицы измерения из строки нормы расхода,
+  /// оставляя только число или диапазон.
+  ///
+  /// Заменяет длинные тире на дефис, удаляет всё, кроме
+  /// цифр, точек, запятых и дефиса, схлопывает пробелы.
+  ///
+  /// Примеры:
+  ///   "1,0-1,5 л/га"  → "1,0-1,5"
+  ///   "0.5 кг/га"     → "0.5"
+  ///   "200г"          → "200"
+  ///   "0,5–1,0"       → "0,5-1,0"   (en dash → дефис)
+  ///   "0,5—1,0 л/т"   → "0,5-1,0"   (em dash → дефис)
+  ///   null / ""       → null
+  static String? stripUnitsFromRate(String? rate) {
+    if (rate == null || rate.trim().isEmpty) return null;
+    final cleaned = rate
+        .replaceAll('–', '-')   // en dash
+        .replaceAll('—', '-')   // em dash
+        .replaceAll(RegExp(r'[^\d.,\-]'), '')
+        .trim();
+    return cleaned.isEmpty ? null : cleaned;
+  }
+  /// Является ли строка нормы валидной: число или диапазон вида "0.5" / "0,5-1,0".
+  static bool isValidRateString(String? rate) {
+    if (rate == null || rate.trim().isEmpty) return false;
+    return RegExp(r'^\d+([.,]\d+)?(-\d+([.,]\d+)?)?$').hasMatch(rate.trim());
   }
 
+  /// Является ли единица нормы известной приложению полной единицей ("л/га", "мл/м²").
+  static bool isValidRateUnit(String? unit) {
+    if (unit == null || unit.isEmpty) return false;
+    if (UnitConstants.rateUnits.contains(unit)) return true;
+    return UnitConstants.nonStandardUnits.contains(unit.toLowerCase());
+  }
+  /// Является ли единица состава допустимой. Пустая — допустима (нестандартные случаи вроде бактерий).
+  static bool isValidIngredientUnit(String? unit) {
+    if (unit == null || unit.isEmpty) return true;
+    return UnitConstants.ingredientUnits.contains(unit.toLowerCase());
+  }
+
+  /// Есть ли в строке хотя бы одна буква (кириллица/латиница).
+  static bool hasLetters(String? s) {
+    if (s == null || s.isEmpty) return false;
+    return RegExp(r'[а-яёa-z]', caseSensitive: false).hasMatch(s);
+  }
+
+  /// Очистка нормы с валидацией: вернёт число/диапазон или null,
+  /// если после удаления единиц осталась невалидная строка ("0,3-0,50,5").
+  static String? sanitizeRate(String? raw) {
+    final cleaned = stripUnitsFromRate(raw);
+    if (cleaned == null) return null;
+    return isValidRateString(cleaned) ? cleaned : null;
+  }
+  
   /// Нормализация состава (без изменений)
   static String normalizeComposition(List<Map<String, String>> items) {
     final validItems = items.where((i) {
@@ -360,11 +403,9 @@ class DataNormalizer {
   }
 
   static String _normalizeUnitSimple(String lower) {
-    if (lower.startsWith('миллиграмм')) return 'мг';
-    if (lower.startsWith('миллилитр')) return 'мл';
-    if (lower.startsWith('килограмм')) return 'кг';
-    if (lower.startsWith('грамм')) return 'г';
-    if (lower.startsWith('литр')) return 'л';
+    for (final entry in UnitConstants.numeratorAliases.entries) {
+      if (lower.startsWith(entry.key)) return entry.value;
+    }
     return lower;
   }
 
@@ -416,13 +457,14 @@ class DataNormalizer {
     
     // Ищем паттерн "буквы/буквы" — стандартная единица с делением
     final slashMatch = RegExp(
-      r'([а-яa-z]+)\s*/\s*([а-яa-z]+)',
+      r'([а-яa-z]+)\s*/\s*(м[²³23]|кв\.?\s*м\.?|куб\.?\s*м\.?|[а-яa-z]+)',
       caseSensitive: false,
     ).firstMatch(rate);
     
     if (slashMatch != null) {
       final numerator = _normalizeUnitSimple(slashMatch.group(1)!.toLowerCase());
-      final denominator = slashMatch.group(2)!.toLowerCase();
+      var denominator = slashMatch.group(2)!.toLowerCase().replaceAll(' ', '');
+      denominator = UnitConstants.denominatorAliases[denominator] ?? denominator;
       return '$numerator/$denominator';
     }
     
@@ -437,11 +479,202 @@ class DataNormalizer {
     if (u.contains('/')) {
       final parts = u.split('/');
       if (parts.length != 2) return null;
-      final numerator = _normalizeUnitSimple(parts[0]);
-      final denominator = parts[1];
+      // Убираем возможные цифры перед единицей: "5л/га" → "л/га"
+      final numRaw = parts[0].replaceFirst(RegExp(r'^[\d.,]+'), '');
+      if (numRaw.isEmpty) return null;
+      final numerator = _normalizeUnitSimple(numRaw);
+      var denominator = parts[1].replaceAll(' ', '');
+      denominator = UnitConstants.denominatorAliases[denominator] ?? denominator;
       return '$numerator/$denominator';
     }
-    return _normalizeUnitSimple(u);
+    final numRaw = u.replaceFirst(RegExp(r'^[\d.,]+'), '');
+    if (numRaw.isEmpty) return null;
+    return _normalizeUnitSimple(numRaw);
   }
 
+  static String? dedupePackageUnit(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final trimmed = raw.trim();
+
+    // Разбираем "число" + "единица", допуская отсутствие пробела
+    // и опциональный дубль единицы после.
+    final match = RegExp(
+      r'^([\d.,]+)\s*([а-яёa-z]+\.?)\s*([а-яёa-z]*\.?)?',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+
+    if (match != null) {
+      final size = match.group(1)!;
+      final unit1 = match.group(2) ?? '';
+      final unit2 = match.group(3) ?? '';
+      if (unit2.isEmpty || unit1.toLowerCase() == unit2.toLowerCase()) {
+        return '$size $unit1'.trim();
+      }
+    }
+    return trimmed;
+  }
+
+  /// Извлекает препаративную форму (аббревиатуру) из названия препарата.
+  /// ПФ должна отделяться от названия символом: запятая, точка или скобка.
+  /// Разделителей может быть несколько ("Метеор, СП, 10 кг").
+  static String? inferFormulationType(String? name) {
+    if (name == null || name.trim().isEmpty) return null;
+    final trimmed = name.trim();
+    final parts = trimmed.split(RegExp(r'[,\.\(\)]'));
+    for (int i = 1; i < parts.length; i++) {
+      final part = parts[i].trim();
+      if (part.isEmpty) continue;
+      final token = part.split(RegExp(r'\s+')).first;
+      final abbr = token.toUpperCase();
+      if (UnitConstants.allFormulations.contains(abbr)) return abbr;
+    }
+    return null;
+  }
+
+  /// Определяет служебное агрегатное состояние по единице нормы.
+  /// Возвращает 'LIQUID' | 'SOLID' | 'TABLET' | null.
+  static String? inferAggregateStateFromUnits(String? rateUnit) {
+    if (rateUnit == null || rateUnit.isEmpty) return null;
+    final numerator = rateUnit.split('/').first.trim().toLowerCase();
+    if (numerator == 'л' || numerator == 'мл') return UnitConstants.stateLiquid;
+    if (numerator == 'кг' || numerator == 'г' || numerator == 'мг') return UnitConstants.stateSolid;
+    if (UnitConstants.nonStandardUnits.contains(numerator)) return UnitConstants.stateTablet;
+    return null;
+  }
+
+  /// Определяет служебное агрегатное состояние по составу.
+  /// 'LIQUID' если все ДВ с /л; 'SOLID' если все с /кг; иначе null.
+  static String? inferAggregateStateFromComposition(String? composition) {
+    if (composition == null || composition.isEmpty) return null;
+    final hasPerVolume = RegExp(r'/[лl]\b', caseSensitive: false).hasMatch(composition);
+    final hasPerMass = RegExp(r'/(кг|kg)\b', caseSensitive: false).hasMatch(composition);
+    if (hasPerVolume && !hasPerMass) return UnitConstants.stateLiquid;
+    if (hasPerMass && !hasPerVolume) return UnitConstants.stateSolid;
+    return null;
+  }
+
+  /// Возвращает либо распознанную аббревиатуру ПФ, либо служебное состояние.
+  /// Приоритет: реальная ПФ из названия → состав → единица нормы.
+  static String? inferFormulationOrState({
+    String? name,
+    String? composition,
+    String? rateUnit,
+  }) {
+    final form = inferFormulationType(name);
+    if (form != null) return form;
+    final fromComp = inferAggregateStateFromComposition(composition);
+    if (fromComp != null) return fromComp;
+    return inferAggregateStateFromUnits(rateUnit);
+  }
+
+  /// Извлекает единицу измерения из заголовка колонки «Норма».
+  /// Примеры:
+  ///   "Норма расхода, кг(л)/га" → "кг(л)/га"
+  ///   "Норма, л/га" → "л/га"
+  ///   "Норма расхода" → null
+  static String? parseUnitFromColumnHeader(String? headerLabel) {
+    if (headerLabel == null || headerLabel.trim().isEmpty) return null;
+    final match = RegExp(
+      r'([а-яa-z]+(?:\([а-яa-z]+\))?\s*/\s*[а-яa-z]+)',
+      caseSensitive: false,
+    ).firstMatch(headerLabel);
+    if (match == null) return null;
+    return match.group(1)!.replaceAll(RegExp(r'\s+'), '').toLowerCase();
+  }
+
+  /// Является ли единица неоднозначной («кг(л)/га», «л(кг)/т» и т.п.).
+  static bool isAmbiguousUnit(String? unit) {
+    if (unit == null || unit.isEmpty) return false;
+    final lower = unit.toLowerCase().replaceAll(' ', '');
+    return RegExp(r'[а-яa-z]+\([а-яa-z]+\)').hasMatch(lower);
+  }
+
+  /// Пытается разрешить неоднозначную единицу по контексту.
+  /// Возвращает нормализованную единицу ('л/га' или 'кг/га') либо null.
+  static String? resolveAmbiguousUnit({
+    required String unit,
+    String? formulationType,
+    String? composition,
+    String? package,
+  }) {
+    final lower = unit.toLowerCase().replaceAll(' ', '');
+    final match = RegExp(r'([а-яa-z]+)\(([а-яa-z]+)\)(/[а-яa-z]+)?').firstMatch(lower);
+    if (match == null) return null;
+    final opt1 = match.group(1)!;
+    final opt2 = match.group(2)!;
+    final denominator = match.group(3) ?? '';
+
+    String? chosen;
+
+    // 1. По препаративной форме
+    if (formulationType != null) {
+      final f = formulationType.toUpperCase();
+      if (UnitConstants.liquidFormulations.contains(f)) {
+        chosen = opt1 == 'л' ? opt1 : (opt2 == 'л' ? opt2 : null);
+      } else if (UnitConstants.solidFormulations.contains(f)) {
+        chosen = opt1 == 'кг' ? opt1 : (opt2 == 'кг' ? opt2 : null);
+      }
+    }
+
+    // 2. По знаменателю концентрации в составе
+    if (chosen == null && composition != null) {
+      final hasPerVolume = RegExp(r'/[лl]\b', caseSensitive: false).hasMatch(composition);
+      final hasPerMass = RegExp(r'/(кг|kg)\b', caseSensitive: false).hasMatch(composition);
+      if (hasPerVolume && !hasPerMass) {
+        chosen = opt1 == 'л' ? opt1 : (opt2 == 'л' ? opt2 : null);
+      } else if (hasPerMass && !hasPerVolume) {
+        chosen = opt1 == 'кг' ? opt1 : (opt2 == 'кг' ? opt2 : null);
+      }
+    }
+
+    // 3. По единице фасовки (устойчиво к слитной записи "20л", "5кг")
+    if (chosen == null && package != null) {
+      final pHasL = RegExp(r'(^|[^а-яa-z])л([^а-яa-z]|$)', caseSensitive: false).hasMatch(package);
+      final pHasKg = RegExp(r'(^|[^а-яa-z])кг([^а-яa-z]|$)', caseSensitive: false).hasMatch(package);
+      if (pHasL && !pHasKg) {
+        chosen = opt1 == 'л' ? opt1 : (opt2 == 'л' ? opt2 : null);
+      } else if (pHasKg && !pHasL) {
+        chosen = opt1 == 'кг' ? opt1 : (opt2 == 'кг' ? opt2 : null);
+      }
+    }
+
+    if (chosen == null) return null;
+    return '$chosen$denominator';
+  }
+
+  /// Ключ для сравнения (поиск дублей, сверка с БД): схлопнуть пробелы + нижний регистр.
+  static String normalizeProductNameKey(String name) {
+    return name.toLowerCase().replaceAll(RegExp(r'[\s,.;:()\[\]{}\-–—]'), '');
+  }
+
+  /// Отображаемое имя: схлопнуть пробелы; первая буква заглавная, остальные — как в оригинале.
+  static String normalizeProductNameDisplay(String name) {
+    var s = name.trim().replaceAll(RegExp(r'\s+'), ' ');
+    // Пробелы вокруг пунктуации
+    s = s.replaceAll(RegExp(r'\s+,'), ',');
+    s = s.replaceAll(RegExp(r',\s+'), ', ');
+    s = s.replaceAll(RegExp(r'\s+\.'), '.');
+    s = s.replaceAll(RegExp(r'\.\s+'), '. ');
+    s = s.replaceAll(RegExp(r'\(\s+'), '(');
+    s = s.replaceAll(RegExp(r'\s+\)'), ')');
+    // Хвостовая пунктуация
+    s = s.replaceAll(RegExp(r'[,.\s]+$'), '');
+    // Висячие закрывающие/открывающие скобки
+    while (s.endsWith(')') && _countChar(s, ')') > _countChar(s, '(')) {
+      s = s.substring(0, s.length - 1).replaceAll(RegExp(r'[,.\s]+$'), '');
+    }
+    while (s.startsWith('(') && _countChar(s, '(') > _countChar(s, ')')) {
+      s = s.substring(1).replaceAll(RegExp(r'^[,.\s]+'), '');
+    }
+    if (s.isEmpty) return s;
+    return s[0].toUpperCase() + s.substring(1);
+  }
+
+  static int _countChar(String s, String ch) {
+    int count = 0;
+    for (int i = 0; i < s.length; i++) {
+      if (s[i] == ch) count++;
+    }
+    return count;
+  }
 } // DataNormalizer

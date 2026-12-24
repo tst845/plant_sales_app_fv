@@ -2,13 +2,13 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:excel/excel.dart';
 import 'package:share_plus/share_plus.dart';
 import '../database/database_helper.dart';
 import '../widgets/import_wizard_dialog.dart';
 import '../widgets/dictionary_editor_dialog.dart';
 import '../services/order_import_service.dart';
 import '../utils/app_logger.dart';
+import '../services/export_service.dart';
 
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
@@ -43,52 +43,7 @@ class SettingsScreen extends StatelessWidget {
     showDialog(context: context, barrierDismissible: false, builder: (ctx) => const AlertDialog(content: Row(children: [CircularProgressIndicator(), SizedBox(width: 20), Text('Генерация файла...')])));
 
     try {
-      final excel = Excel.createExcel();
-      
-      final sheetOrders = excel['Заказы'];
-      sheetOrders.appendRow([
-        TextCellValue('ID заказа'), TextCellValue('Дата'), TextCellValue('Клиент'),
-        TextCellValue('Статус'), TextCellValue('Примечание'), TextCellValue('Итоговая сумма')
-      ]);
-
-      final sheetItems = excel['Позиции'];
-      sheetItems.appendRow([
-        TextCellValue('ID заказа'), TextCellValue('ID Препарата'), TextCellValue('Наименование'),
-        TextCellValue('Цена (базовая)'), TextCellValue('Скидка %'), TextCellValue('Норма расхода'),
-        TextCellValue('Площадь, га'), TextCellValue('Ед. изм.'), TextCellValue('Стоимость позиции')
-      ]);
-
-      if (excel.sheets.containsKey('Sheet1')) excel.delete('Sheet1');
-
-      for (var order in orders) {
-        final dateStr = '${order.orderDate.day}.${order.orderDate.month}.${order.orderDate.year}';
-        
-        sheetOrders.appendRow([
-          IntCellValue(order.id!),
-          TextCellValue(dateStr),
-          TextCellValue(order.clientName),
-          TextCellValue(order.status),
-          TextCellValue(order.notes ?? ''),
-          DoubleCellValue(order.totalAmount),
-        ]);
-
-        for (var item in order.items) {
-          sheetItems.appendRow([
-            IntCellValue(order.id!),
-            item.productId != null ? IntCellValue(item.productId!) : TextCellValue(''),
-            TextCellValue(item.productName),
-            DoubleCellValue(item.basePrice),
-            DoubleCellValue(item.discountPercent),
-            DoubleCellValue(item.rate),
-            DoubleCellValue(item.area),
-            TextCellValue(item.packageUnit),
-            DoubleCellValue(item.totalPrice),
-          ]);
-        }
-      }
-
-      final bytes = excel.save();
-      if (bytes == null) throw Exception('Ошибка генерации');
+      final Uint8List uint8Bytes = ExportService.buildOrdersBackupExcel(orders);
 
       if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
 
@@ -98,7 +53,7 @@ class SettingsScreen extends StatelessWidget {
       final Uri? outputUri = await FilePicker.saveFile(
         dialogTitle: 'Сохранить бэкап заказов',
         fileName: fileName,
-        bytes: Uint8List.fromList(bytes),
+        bytes: uint8Bytes,
         type: FileType.custom,
         allowedExtensions: ['xlsx'],
       );
@@ -142,45 +97,8 @@ class SettingsScreen extends StatelessWidget {
     );
 
     try {
-      final excel = Excel.createExcel();
-      final Sheet sheet = excel['Каталог'];
-      
-      if (excel.sheets.containsKey('Sheet1')) {
-        excel.delete('Sheet1');
-      }
-
-      sheet.appendRow([
-        TextCellValue('Название'),
-        TextCellValue('Тип'),
-        TextCellValue('Действующие вещества'),
-        TextCellValue('Описание'),
-        TextCellValue('Норма расхода'),
-        TextCellValue('Фасовка'),
-        TextCellValue('Цена, руб.'),
-        TextCellValue('Производитель'),
-        TextCellValue('Культуры'),
-        TextCellValue('Болезни'),
-      ]);
-
-      for (final p in products) {
-        sheet.appendRow([
-          TextCellValue(p.name),
-          TextCellValue(p.category),
-          TextCellValue(p.composition ?? ''),
-          TextCellValue(p.description ?? ''),
-          TextCellValue(p.consumptionRate ?? ''),
-          TextCellValue(p.package ?? ''),
-          p.price != null ? DoubleCellValue(p.price!) : TextCellValue(''),
-          TextCellValue(p.manufacturer ?? ''),
-          TextCellValue(p.cultures.join(', ')), 
-          TextCellValue(p.diseases.join(', ')), 
-        ]);
-      }
-
-      final bytes = excel.save();
-      if (bytes == null) throw Exception('Не удалось сгенерировать файл');
-      
-      final Uint8List uint8Bytes = Uint8List.fromList(bytes);
+      // формирование файла
+      final Uint8List uint8Bytes = ExportService.buildCatalogExcel(products);
 
       if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
 

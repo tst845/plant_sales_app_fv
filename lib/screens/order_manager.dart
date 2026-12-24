@@ -2,7 +2,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import '../models/order.dart';
-import 'order_manager.dart';
 
 enum ActiveOrderMode { none, draft, editing }
 

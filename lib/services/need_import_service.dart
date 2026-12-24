@@ -1,7 +1,11 @@
 // lib/services/need_import_service.dart
-import 'package:excel/excel.dart' hide Border;
+// import 'package:excel/excel.dart' hide Border;
+import 'package:excel_plus/excel_plus.dart' hide Border;
 import '../models/need_item.dart';
 import '../utils/data_normalizer.dart';
+import '../constants/units.dart';
+import '../utils/formula_guard.dart';
+import '../utils/money.dart';
 
 class NeedImportService {
   // Корни слов для поиска шапки
@@ -14,7 +18,7 @@ class NeedImportService {
     'rate': ['норм', 'расход', 'дозир', 'норматив'],
     'area': ['площ', 'га','гектар','поле','сад',],
     'quantity': ['кол', 'объем', 'объём', 'требует', 'потреб', 'нужно'],
-    // 'unit': ['ед', 'изм', 'единиц',],
+    'unit': ['ед', 'изм', 'единиц',],
     'price': ['цен', 'стоим', 'руб', 'прайс', 'стоимост'],
   };
 
@@ -74,7 +78,7 @@ class NeedImportService {
     final duplicates = <String>[];
 
     for (var item in items) {
-      final key = item.rawName.trim().toLowerCase();
+      final key = DataNormalizer.normalizeProductNameKey(item.rawName);
       if (key.isEmpty) continue;
       if (seen.contains(key)) {
         duplicates.add(item.rawName);
@@ -151,40 +155,53 @@ class NeedImportService {
   /// [columnMapping] — словарь вида {'name': 0, 'type': 2, 'rate': -1, ...}
   static List<NeedItem> buildItems(
     List<dynamic> dataRows,
-    Map<String, int> columnMapping,
-  ) {
+    Map<String, int?> columnMapping, {
+    String sheetName = '',
+    bool readFormulas = true,
+    Set<String> clearFormulaCells = const {},
+  }) {
     final items = <NeedItem>[];
     int rowCount = 0;
 
-    for (final row in dataRows) {
-      // Лимит 100 строк
+    for (int i = 0; i < dataRows.length; i++) {
       if (rowCount >= 100) {
-        // Добавляем маркер в первый item, чтобы UI мог предупредить
         if (items.isNotEmpty) {
           items.first.warning = 'Импорт ограничен 100 позициями. Остальные строки проигнорированы.';
         }
         break;
       }
-      if (row.isEmpty) continue;
+      final row = dataRows[i];
+      if (row == null || row.isEmpty) continue;
 
       String getCell(String field) {
         final idx = columnMapping[field] ?? -1;
         if (idx == -1 || idx >= row.length) return '';
-        return (row[idx]?.value?.toString() ?? '').replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
+        final v = FormulaGuard.readCellText(
+          row[idx],
+          readFormulas: readFormulas,
+          clearCells: clearFormulaCells,
+          sheetName: sheetName,
+          rowIndex: i,
+          colIndex: idx,
+        );
+        return (v ?? '').replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
       }
 
-      final rawName = getCell('name');
-      if (rawName.isEmpty) continue; // Без имени пропускаем
-      
-      // Пропускаем итоговые строки
-      final lowerName = rawName.toLowerCase();
+      final rawName = DataNormalizer.normalizeProductNameDisplay(getCell('name'));
+      if (rawName.isEmpty) continue;
+
+      final lowerName = rawName.toLowerCase().trim();
       if (lowerName.startsWith('итого') || lowerName.startsWith('всего')) continue;
 
-      // Парсим числа
+      const headerWords = [
+        'наимен', 'назв', 'преп', 'прод',
+        'удобр', 'средст', 'сзр', 'номен',
+      ];
+      if (headerWords.any((w) => lowerName == w || lowerName.startsWith('$w '))) continue;
+
       double? parseNumber(String text) {
         final t = text.trim();
         if (t.isEmpty) return null;
-        // Убираем пробелы / NBSP / узкий NBSP, заменяем запятую на точку
         final cleaned = t
             .replaceAll(RegExp(r'[\s\u00A0\u202F]+'), '')
             .replaceAll(',', '.');
@@ -193,20 +210,64 @@ class NeedImportService {
         return double.tryParse(match.group(0)!);
       }
 
+      final unitColIdx = columnMapping['unit'] ?? -1;
+      final rateCell = getCell('rate');
+      String? rateUnit;
+      if (unitColIdx != -1) {
+        rateUnit = _resolveRateUnit(getCell('unit'));
+      } else {
+        final extracted = DataNormalizer.extractRateUnit(rateCell);
+        rateUnit = extracted != null ? _resolveRateUnit(extracted) : null;
+      }
+
+      final typeCell = getCell('type');
+      final priceDouble = parseNumber(getCell('price'));
       final item = NeedItem(
         rawName: rawName,
         oldRawName: rawName,
-        type: getCell('type').isNotEmpty ? DataNormalizer.normalizeProductType(getCell('type')) : null,
-        rate: parseNumber(getCell('rate')),
+        type: typeCell.isNotEmpty ? DataNormalizer.normalizeProductType(typeCell) : null,
+        rate: parseNumber(rateCell),
+        rateUnit: rateUnit,
         area: parseNumber(getCell('area')),
         quantity: parseNumber(getCell('quantity')),
-        price: parseNumber(getCell('price')),
+        priceCents: priceDouble != null ? Money.roundHalfEven(priceDouble * 100) : null,
       );
-      
+
       items.add(item);
       rowCount++;
     }
-
     return items;
   }
+    /// Приводит сырую единицу из Excel к полной ('л' → 'л/га', 'мл/м²' → 'мл/м²').
+  /// Возвращает null, если единица неоднозначна, не распознана или не входит
+  /// в список известных приложению (UnitConstants.rateUnits).
+  static String? _resolveRateUnit(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+
+    // Неоднозначные ('кг(л)/га') — не принимаем, пользователь выберет вручную
+    if (DataNormalizer.isAmbiguousUnit(trimmed)) return null;
+
+    final lower = trimmed.toLowerCase().replaceAll(' ', '');
+    String candidate;
+    if (!lower.contains('/') && !UnitConstants.nonStandardUnits.contains(lower)) {
+      // Только числитель ('л', 'кг', 'мл') — добавляем /га
+      candidate = '$trimmed/га';
+    } else {
+      candidate = trimmed;
+    }
+
+    final normalized = DataNormalizer.normalizeRateUnit(candidate);
+    if (normalized == null) return null;
+
+    // Принимаем известные полные единицы и нестандартные (шт/таб.)
+    if (!UnitConstants.rateUnits.contains(normalized) &&
+        !UnitConstants.nonStandardUnits.contains(normalized)) {
+      return null;
+    }
+    return normalized;
+  }
+
+
+
 }

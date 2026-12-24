@@ -2,7 +2,7 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:excel/excel.dart' hide Border;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter/services.dart';
 import '../database/database_helper.dart';
 import 'product_form_screen.dart';
@@ -17,6 +17,10 @@ import '../utils/app_logger.dart';
 import 'need_collector_screen.dart'; 
 import '../models/need_item.dart';
 import '../utils/data_normalizer.dart';
+import '../models/units.dart';
+import '../services/export_service.dart';
+import '../constants/units.dart';
+
 
 class CatalogFilter {
   Set<String> categories = {};
@@ -24,25 +28,23 @@ class CatalogFilter {
   Set<String> diseases = {};
   double? minPrice;
   double? maxPrice;
-  String sortBy = 'name';
-  bool sortAscending = true;
-  bool sortByCalculator = false; // НОВОЕ: Сортировка по калькулятору
+  String sortBy = 'new';        // 'new' | 'name' | 'price'
+  bool sortAscending = false;   // по умолчанию — сначала новые
+  bool sortByCalculator = false;
 
   bool get hasActiveFilters =>
       categories.isNotEmpty || cultures.isNotEmpty || diseases.isNotEmpty || minPrice != null || maxPrice != null;
 
+  /// Сброс только фильтров. Сортировка — «запоминаемая», её не трогаем.
   void reset() {
     categories.clear();
     cultures.clear();
     diseases.clear();
     minPrice = null;
     maxPrice = null;
-    sortBy = 'name';
-    sortAscending = true;
-    sortByCalculator = false;
   }
 
-    List<Product> apply(List<Product> input, String query) {
+  List<Product> apply(List<Product> input, String query) {
     var result = input;
 
     if (query.isNotEmpty) {
@@ -50,8 +52,8 @@ class CatalogFilter {
       result = result.where((p) =>
         p.name.toLowerCase().contains(q) ||
         (p.composition?.toLowerCase().contains(q) ?? false) ||
-        p.cultures.any((c) => c.toLowerCase().contains(q)) || // <-- Ищем в списке
-        p.diseases.any((d) => d.toLowerCase().contains(q))    // <-- Ищем в списке
+        p.cultures.any((c) => c.toLowerCase().contains(q)) ||
+        p.diseases.any((d) => d.toLowerCase().contains(q))
       ).toList();
     }
 
@@ -60,11 +62,9 @@ class CatalogFilter {
     }
     if (cultures.isNotEmpty) {
       result = result.where((p) {
-        // Больше не нужен split, просто проверяем пересечение множеств
         return p.cultures.map((e) => e.trim()).toSet().intersection(cultures).isNotEmpty;
       }).toList();
     }
-
     if (diseases.isNotEmpty) {
       result = result.where((p) {
         return p.diseases.map((e) => e.trim()).toSet().intersection(diseases).isNotEmpty;
@@ -75,7 +75,7 @@ class CatalogFilter {
     if (maxPrice != null) result = result.where((p) => p.price != null && p.price! <= maxPrice!).toList();
 
     result.sort((a, b) {
-      // 1. Сначала сортируем по калькулятору (если включено)
+      // 1. Сначала из калькулятора (если включено)
       if (sortByCalculator) {
         final inA = CalculatorManager.instance.items.value.any((e) => e.productId == a.id);
         final inB = CalculatorManager.instance.items.value.any((e) => e.productId == b.id);
@@ -83,12 +83,14 @@ class CatalogFilter {
         if (!inA && inB) return 1;
       }
 
-      // 2. Затем стандартная сортировка (по имени или цене)
+      // 2. Затем стандартная сортировка
       int cmp = 0;
       if (sortBy == 'name') {
         cmp = a.name.toLowerCase().compareTo(b.name.toLowerCase());
       } else if (sortBy == 'price') {
         cmp = (a.price ?? 0.0).compareTo(b.price ?? 0.0);
+      } else if (sortBy == 'new') {
+        cmp = (a.id ?? 0).compareTo(b.id ?? 0);
       }
       return sortAscending ? cmp : -cmp;
     });
@@ -125,6 +127,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
   bool _isSelectionConfirmed = false; // <-- НОВАЯ ПЕРЕМЕННАЯ (Фаза 2)
  
   Set<int> _selectedIds = {};
+    // Запомненные параметры сортировки (persisted)
+  String _savedSortBy = 'new';
+  bool _savedSortAscending = false;
+  bool _savedSortByCalculator = false;
 
   // Этот метод вызывается, когда в БД что-то изменилось (очистка/импорт)
   void _onDbUpdate() {
@@ -149,11 +155,66 @@ class _CatalogScreenState extends State<CatalogScreen> {
     DatabaseHelper.dbUpdateTrigger.addListener(_onDbUpdate); // <-- Добавляем слушатель
     FilterManager.instance.applyTrigger.addListener(_onApplyExternalFilters);
     // Если пришли из заказа с флагом, сразу включаем режим выбора
+    // Если пришли из заказа с флагом, сразу включаем режим выбора
     if (widget.isOrderSelectionMode) {
       _isSelectionMode = true;
       _isSelectionConfirmed = false;
     }
-    _loadData();
+    _initWithSettings();
+  }
+
+  Future<void> _initWithSettings() async {
+    await _loadSortSettings();
+    await _loadData();
+  }
+
+  Future<void> _loadSortSettings() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final sortBy = prefs.getString('catalog_sort_by') ?? 'new';
+      final asc = prefs.getBool('catalog_sort_asc') ?? false;
+      final calc = prefs.getBool('catalog_sort_calc') ?? false;
+      _savedSortBy = sortBy;
+      _savedSortAscending = asc;
+      _savedSortByCalculator = calc;
+      _filter.sortBy = sortBy;
+      _filter.sortAscending = asc;
+      _filter.sortByCalculator = calc;
+      if (mounted) setState(() {});
+    } catch (e, st) {
+      AppLogger().e('Не удалось загрузить настройки сортировки', error: e, stackTrace: st);
+    }
+  }
+
+  Future<void> _saveSortSettings(String sortBy, bool asc, bool calc) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('catalog_sort_by', sortBy);
+      await prefs.setBool('catalog_sort_asc', asc);
+      await prefs.setBool('catalog_sort_calc', calc);
+    } catch (e, st) {
+      AppLogger().e('Не удалось сохранить настройки сортировки', error: e, stackTrace: st);
+    }
+    if (mounted) {
+      setState(() {
+        _savedSortBy = sortBy;
+        _savedSortAscending = asc;
+        _savedSortByCalculator = calc;
+      });
+    }
+  }
+
+  String _savedCriterionLabel() {
+    String crit;
+    switch (_savedSortBy) {
+      case 'new': crit = 'По новизне'; break;
+      case 'price': crit = 'По цене'; break;
+      case 'name':
+      default: crit = 'По названию';
+    }
+    final dir = _savedSortAscending ? 'по возрастанию' : 'по убыванию';
+    final calc = _savedSortByCalculator ? ', сначала из калькулятора' : '';
+    return '$crit ($dir$calc)';
   }
 
   @override
@@ -210,13 +271,6 @@ class _CatalogScreenState extends State<CatalogScreen> {
 
   void _hideKeyboard() => _searchFocusNode.unfocus();
 
-  void _toggleSelectionMode() {
-    setState(() {
-      _isSelectionMode = !_isSelectionMode;
-      if (!_isSelectionMode) _selectedIds.clear();
-    });
-  }
-
   void _toggleSelection(int id) {
     setState(() {
       if (_selectedIds.contains(id)) {
@@ -227,6 +281,32 @@ class _CatalogScreenState extends State<CatalogScreen> {
     });
   }
 
+  Widget _buildCategoryWithFormulation(Product product) {
+    return Row(
+      children: [
+        Text(product.category, style: TextStyle(color: Colors.grey.shade700, fontSize: 13)),
+        if (product.formulationType != null &&
+            product.formulationType!.isNotEmpty &&
+            product.formulationType != UnitConstants.stateLiquid &&
+            product.formulationType != UnitConstants.stateSolid &&
+            product.formulationType != UnitConstants.stateTablet) ...[
+          const SizedBox(width: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+            decoration: BoxDecoration(
+              color: Colors.blue.shade50,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: Colors.blue.shade200),
+            ),
+            child: Text(
+              product.formulationType!,
+              style: TextStyle(fontSize: 11, color: Colors.blue.shade700, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
   // ============================================================
   // ЭКСПОРТ (С ДИАЛОГОВЫМ ОКНОМ)
   // ============================================================
@@ -373,60 +453,15 @@ class _CatalogScreenState extends State<CatalogScreen> {
     showDialog(context: context, barrierDismissible: false, builder: (ctx) => const AlertDialog(content: Row(children: [CircularProgressIndicator(), SizedBox(width: 20), Text('Генерация Excel...')])));
 
     try {
-      final excel = Excel.createExcel();
-      final Sheet sheet = excel['Каталог'];
-      if (excel.sheets.containsKey('Sheet1')) excel.delete('Sheet1');
-
-      // Формируем заголовки
-      List<TextCellValue> headers = [
-        TextCellValue('Название'), TextCellValue('Тип'), TextCellValue('Действующие вещества'), 
-        TextCellValue('Описание'), TextCellValue('Норма расхода'), TextCellValue('Фасовка'), 
-        TextCellValue('Цена, руб.'), TextCellValue('Производитель'), TextCellValue('Культуры'), TextCellValue('Болезни'),
-      ];
-      
-      if (exportCalcData) {
-        if (expPercent) headers.add(TextCellValue('Скидка, %'));
-        if (expRub) headers.add(TextCellValue('Скидка, руб.'));
-        if (expCalcRate) headers.add(TextCellValue('Норма (калькулятор)'));
-        if (expFinalPack) headers.add(TextCellValue('Итоговая цена за упак.'));
-        if (expFinalHa) headers.add(TextCellValue('Итоговая цена за га'));
-      }
-      sheet.appendRow(headers);
-
-      for (final p in productsToExport) {
-        List<CellValue?> rowData = [
-          TextCellValue(p.name), TextCellValue(p.category), TextCellValue(p.composition ?? ''), 
-          TextCellValue(p.description ?? ''), TextCellValue(p.consumptionRate ?? ''), TextCellValue(p.package ?? ''), 
-          p.price != null ? DoubleCellValue(p.price!) : TextCellValue(''), TextCellValue(p.manufacturer ?? ''), 
-          TextCellValue(p.cultures.join(', ')), 
-          TextCellValue(p.diseases.join(', ')),
-        ];
-
-        if (exportCalcData) {
-          CalcItem? calcItem;
-          try { calcItem = calcItems.firstWhere((e) => e.productId == p.id); } catch (_) {}
-
-          if (expPercent) rowData.add(TextCellValue(calcItem?.percent != null ? (calcItem!.percent! / 100).toStringAsFixed(4) : ''));
-          if (expRub) rowData.add(calcItem?.rub != null ? DoubleCellValue(calcItem!.rub!) : TextCellValue(''));
-          if (expCalcRate) rowData.add(calcItem != null ? DoubleCellValue(calcItem.rate) : TextCellValue(''));
-          
-          double? finalPack;
-          double? finalHa;
-          if (calcItem != null && calcItem.percent != null) {
-            finalPack = calcItem.basePrice * (1 - calcItem.percent! / 100);
-            finalHa = finalPack * calcItem.rate;
-          }
-          
-          if (expFinalPack) rowData.add(finalPack != null ? DoubleCellValue(finalPack) : TextCellValue(''));
-          if (expFinalHa) rowData.add(finalHa != null ? DoubleCellValue(finalHa) : TextCellValue(''));
-        }
-
-        sheet.appendRow(rowData);
-      }
-
-      final bytes = excel.save();
-      if (bytes == null) throw Exception('Ошибка генерации');
-      final uint8Bytes = Uint8List.fromList(bytes);
+        final uint8Bytes = ExportService.buildCatalogWithCalcsExcel(
+        productsToExport,
+        calcItems: exportCalcData ? calcItems : null,
+        expPercent: expPercent,
+        expRub: expRub,
+        expCalcRate: expCalcRate,
+        expFinalPack: expFinalPack,
+        expFinalHa: expFinalHa,
+      );
 
       if (mounted) Navigator.of(context, rootNavigator: true).pop();
 
@@ -689,6 +724,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
     String tempSortBy = _filter.sortBy;
     bool tempAscending = _filter.sortAscending;
     bool tempSortByCalculator = _filter.sortByCalculator;
+    bool savedRecently = false;
 
     showModalBottomSheet(
       context: context,
@@ -699,10 +735,61 @@ class _CatalogScreenState extends State<CatalogScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('Сортировка', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text('Сортировка', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.refresh, color: Colors.grey),
+                    tooltip: 'Сбросить к запомненным',
+                    onPressed: () {
+                      setModalState(() {
+                        tempSortBy = _savedSortBy;
+                        tempAscending = _savedSortAscending;
+                        tempSortByCalculator = _savedSortByCalculator;
+                      });
+                    },
+                  ),                  
+                  SizedBox(
+                    height: 36,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.green.shade600,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () async {
+                        await _saveSortSettings(tempSortBy, tempAscending, tempSortByCalculator);
+                        if (!ctx.mounted) return;
+                        setModalState(() => savedRecently = true);
+                        Future.delayed(const Duration(milliseconds: 1500), () {
+                          if (!ctx.mounted) return;
+                          setModalState(() => savedRecently = false);
+                        });
+                      },
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          Opacity(
+                            opacity: savedRecently ? 0 : 1,
+                            child: const Text('Запомнить', style: TextStyle(fontSize: 13)),
+                          ),
+                          Opacity(
+                            opacity: savedRecently ? 1 : 0,
+                            child: const Icon(Icons.done_all, size: 18),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
               const SizedBox(height: 16),
-              
-              // НОВОЕ: Сортировка по калькулятору
+
+              // Сортировка по калькулятору
               CheckboxListTile(
                 title: const Text('Сначала из калькулятора', style: TextStyle(fontSize: 16)),
                 value: tempSortByCalculator,
@@ -710,15 +797,38 @@ class _CatalogScreenState extends State<CatalogScreen> {
                 contentPadding: EdgeInsets.zero,
               ),
               const Divider(),
-              
-              const Text('Критерий:', style: TextStyle(color: Colors.grey)),
-              RadioListTile<String>(title: const Text('По названию'), value: 'name', groupValue: tempSortBy, onChanged: (v) => setModalState(() => tempSortBy = v!), contentPadding: EdgeInsets.zero),
-              RadioListTile<String>(title: const Text('По цене'), value: 'price', groupValue: tempSortBy, onChanged: (v) => setModalState(() => tempSortBy = v!), contentPadding: EdgeInsets.zero),
-              
+
+              RadioListTile<String>(
+                title: const Text('По новизне'),
+                value: 'new',
+                groupValue: tempSortBy,
+                onChanged: (v) => setModalState(() => tempSortBy = v!),
+                contentPadding: EdgeInsets.zero,
+              ),
+              RadioListTile<String>(
+                title: const Text('По названию'),
+                value: 'name',
+                groupValue: tempSortBy,
+                onChanged: (v) => setModalState(() => tempSortBy = v!),
+                contentPadding: EdgeInsets.zero,
+              ),
+              RadioListTile<String>(
+                title: const Text('По цене'),
+                value: 'price',
+                groupValue: tempSortBy,
+                onChanged: (v) => setModalState(() => tempSortBy = v!),
+                contentPadding: EdgeInsets.zero,
+              ),
+
               const Divider(),
               SwitchListTile(
-                title: Text(tempAscending ? 'По возрастанию (А-Я, 0-9)' : 'По убыванию (Я-А, 9-0)'),
-                value: tempAscending, 
+                title: Text(() {
+                  if (tempSortBy == 'new') {
+                    return tempAscending ? 'По возрастанию (сначала старые)' : 'По убыванию (сначала новые)';
+                  }
+                  return tempAscending ? 'По возрастанию (А-Я, 0-9)' : 'По убыванию (Я-А, 9-0)';
+                }()),
+                value: tempAscending,
                 onChanged: (v) => setModalState(() => tempAscending = v),
                 contentPadding: EdgeInsets.zero,
               ),
@@ -748,29 +858,11 @@ class _CatalogScreenState extends State<CatalogScreen> {
   // --- Метод конвертации Product в OrderItem ---
   OrderItem _createOrderItem(Product p) {
     double rate = 1.0;
-    String unit = 'л';
-
     if (p.consumptionRate != null && p.consumptionRate!.isNotEmpty) {
       final match = RegExp(r'(\d+[.,]?\d*)').firstMatch(p.consumptionRate!);
       if (match != null) {
         rate = double.tryParse(match.group(1)!.replaceAll(',', '.')) ?? 1.0;
       }
-
-      final unitMatch = RegExp(
-        r'(л/га|кг/га|г/га|мл/га|л/т|кг/т)',
-        caseSensitive: false,
-      ).firstMatch(p.consumptionRate!);
-      if (unitMatch != null) {
-        unit = unitMatch.group(1)!.toLowerCase();
-      }
-    }
-
-    // Fallback: если норма пустая или без единицы — берём из фасовки
-    if (unit == 'л' && p.package != null && p.package!.isNotEmpty) {
-      final lower = p.package!.toLowerCase();
-      if (lower.contains('кг')) unit = 'кг';
-      else if (lower.contains('г')) unit = 'г';
-      else if (lower.contains('мл')) unit = 'мл';
     }
 
     return OrderItem(
@@ -779,9 +871,9 @@ class _CatalogScreenState extends State<CatalogScreen> {
       basePrice: p.price ?? 0.0,
       discountPercent: 0.0,
       rate: rate,
+      rateUnit: p.rateUnit,                // полная единица ('л/га')
       area: 1.0,
-      // packageVolume: 1.0, // Больше не используется, но оставляем для совместимости
-      packageUnit: unit,
+      packageUnit: p.derivePackageUnit(),  // только числитель ('л' / 'кг' / 'таб.')
     );
   }
 
@@ -1003,10 +1095,8 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       int failed = 0;
                       for (var id in _selectedIds) {
                         final p = _products.firstWhere((element) => element.id == id);
-                        if (p.price != null) {
-                          if (CalculatorManager.instance.addProduct(p)) {
-                            added++;
-                          }
+                        if (CalculatorManager.instance.addProduct(p)) {
+                          added++;
                         } else {
                           failed++;
                         }
@@ -1018,7 +1108,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
                       });
                       
                       String msg = 'Добавлено в калькулятор: $added';
-                      if (failed > 0) msg += '. Пропущено (нет цены): $failed';
+                      if (failed > 0) msg += '. Пропущено (лимит 50): $failed';
                       
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(content: Text(msg), backgroundColor: failed > 0 ? Colors.orange : Colors.green)
@@ -1125,23 +1215,40 @@ class _CatalogScreenState extends State<CatalogScreen> {
       child: InputChip(label: Text(label, style: const TextStyle(fontSize: 12)), onDeleted: onDeleted, deleteIconColor: Colors.red),
     );
   }
+    /// Единица, в которой показывается цена.
+  String? _unitForPrice(Product p) {
+  // Знаменатель цены берём из числителя нормы, но только для л/кг
+    if (p.rateUnit != null) {
+      final num = p.rateUnit!.split('/').first.trim().toLowerCase();
+      if (num == 'л' || num == 'кг') return num;
+      return null;  // мл, г, таб. и т.д. → просто ₽
+    }
+    return null;  // нет нормы → просто ₽
+  }
+
+    /// Форматирует цену с единицей: "3081.72 ₽/л" или "3081.72 ₽".
+  String _fmtPrice(double price, String? unit) {
+    return unit != null
+        ? '${price.toStringAsFixed(2)} ₽/$unit'
+        : '${price.toStringAsFixed(2)} ₽';
+  }
 
   Widget _buildProductCard(Product product, List<CalcItem> calcItems) {
-    String consumptionWithUnit = _formatConsumptionRate(product.consumptionRate, product.package);
+    String consumptionWithUnit = _formatConsumptionRate(
+      product.consumptionRate, 
+      product.package, 
+      rateUnit: product.rateUnit,
+    );
 
     CalcItem? calcItem;
     try {
       calcItem = calcItems.firstWhere((item) => item.productId == product.id);
     } catch (_) {}
 
-    String unitStr = 'л';
-    if (product.package != null && product.package!.toLowerCase().contains('кг')) {
-      unitStr = 'кг';
-    }
+    final unitStr = _unitForPrice(product);
     final isInCalc = calcItem != null;
 
     Widget? priceWidget;
-    // ... (Блок формирования priceWidget остается без изменений) ...
     if (product.price != null) {
       if (isInCalc && calcItem.finalPrice != null) {
         priceWidget = Column(
@@ -1150,37 +1257,41 @@ class _CatalogScreenState extends State<CatalogScreen> {
             Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Text('${product.price!.toStringAsFixed(2)} ₽/$unitStr', style: const TextStyle(decoration: TextDecoration.lineThrough, color: Colors.grey, fontSize: 13)),
+                Text(_fmtPrice(product.price!, unitStr), style: const TextStyle(decoration: TextDecoration.lineThrough, color: Colors.grey, fontSize: 13)),
                 const SizedBox(width: 4),
                 Text('- ${calcItem.percent!.toStringAsFixed(0)}%', style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold, fontSize: 13)),
                 const SizedBox(width: 4),
-                Text('= ${calcItem.finalPrice!.toStringAsFixed(2)} ₽/$unitStr', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 15)),
+                Text('= ${_fmtPrice(calcItem.finalPrice!, unitStr)}', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 15)),
               ],
             ),
-            const SizedBox(height: 2),
-            Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text('(${(calcItem.basePrice * calcItem.rate).toStringAsFixed(2)} ₽/га)', style: const TextStyle(decoration: TextDecoration.lineThrough, color: Colors.grey, fontSize: 12)),
-                const SizedBox(width: 4),
-                Text('- ${calcItem.percent!.toStringAsFixed(0)}%', style: const TextStyle(color: Colors.red, fontSize: 12)),
-                const SizedBox(width: 4),
-                Text('= ${(calcItem.finalPrice! * calcItem.rate).toStringAsFixed(2)} ₽/га', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 13)),
-              ],
-            ),
+            if (unitStr != null) ...[
+              const SizedBox(height: 2),
+              Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text('(${(calcItem.basePrice * calcItem.rate).toStringAsFixed(2)} ₽/га)', style: const TextStyle(decoration: TextDecoration.lineThrough, color: Colors.grey, fontSize: 12)),
+                  const SizedBox(width: 4),
+                  Text('- ${calcItem.percent!.toStringAsFixed(0)}%', style: const TextStyle(color: Colors.red, fontSize: 12)),
+                  const SizedBox(width: 4),
+                  Text('= ${(calcItem.finalPrice! * calcItem.rate).toStringAsFixed(2)} ₽/га', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 13)),
+                ],
+              ),
+            ],
           ],
         );
       } else if (isInCalc) {
         priceWidget = Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('${product.price!.toStringAsFixed(2)} ₽/$unitStr', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 15)),
-            const SizedBox(height: 2),
-            Text('(${(calcItem.basePrice * calcItem.rate).toStringAsFixed(2)} ₽/га)', style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.green, fontSize: 13)),
+            Text(_fmtPrice(product.price!, unitStr), style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 15)),
+            if (unitStr != null) ...[
+              const SizedBox(height: 2),
+              Text('(${(calcItem.basePrice * calcItem.rate).toStringAsFixed(2)} ₽/га)', style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.green, fontSize: 13)),
+            ],
           ],
         );
       } else {
-        priceWidget = Text('${product.price!.toStringAsFixed(2)} ₽/$unitStr', style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 15));
+        priceWidget = Text(_fmtPrice(product.price!, unitStr), style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green, fontSize: 15));
       }
     }
 
@@ -1205,7 +1316,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const SizedBox(height: 4),
-            Text(product.category, style: TextStyle(color: Colors.grey.shade700, fontSize: 13)),
+            _buildCategoryWithFormulation(product),
             if (priceWidget != null) ...[
               const SizedBox(height: 4),
               priceWidget,
@@ -1238,7 +1349,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
               onPressed: () {
                 if (!isInCalc) {
                   final added = CalculatorManager.instance.addProduct(product);
-                  if (!added) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Достигнут лимит (50) или нет цены.')));
+                  if (!added) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Достигнут лимит (50).')));
                 } else {
                   CalculatorManager.instance.removeItem(product.id!);
                 }
@@ -1254,7 +1365,7 @@ class _CatalogScreenState extends State<CatalogScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const SizedBox(height: 4),
-            Text(product.category, style: TextStyle(color: Colors.grey.shade700, fontSize: 13)),
+            _buildCategoryWithFormulation(product),
             if (priceWidget != null) ...[
               const SizedBox(height: 6),
               priceWidget,
@@ -1344,24 +1455,10 @@ class _CatalogScreenState extends State<CatalogScreen> {
     );
   }
 
-  String _formatConsumptionRate(String? rate, String? package) {
+  String _formatConsumptionRate(String? rate, String? package, {String? rateUnit}) {
     if (rate == null || rate.isEmpty) return '';
-    return rate;
-  }
-
-  Widget _buildInfoRow(String label, String value, {bool isPrice = false}) {
-    return Row(
-      children: [
-        Text('$label: ', style: TextStyle(color: Colors.grey.shade600, fontSize: 13)),
-        Expanded(
-          child: Text(
-            value,
-            style: TextStyle(fontWeight: isPrice ? FontWeight.bold : FontWeight.normal, color: isPrice ? Colors.green.shade700 : Colors.black87, fontSize: 13),
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-      ],
-    );
+    // consumptionRate теперь всегда без единицы; склеиваем с rateUnit
+    return rateUnit != null && rateUnit.isNotEmpty ? '$rate $rateUnit' : rate;
   }
 
   Widget _buildDetailRow(String label, String value) {

@@ -129,8 +129,9 @@ class _AnalogScreenState extends State<AnalogScreen> {
           basePrice: p.price ?? 0.0,
           discountPercent: 0.0,
           rate: finalRate,
+          rateUnit: p.rateUnit,
           area: 1.0,
-          packageUnit: unit,
+          packageUnit:  p.derivePackageUnit(),
         ));
         added++;
       }
@@ -212,6 +213,14 @@ class _AnalogScreenState extends State<AnalogScreen> {
               ),
               const SizedBox(height: 4),
               Text(p.manufacturer ?? 'Производитель не указан', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+              if (p.consumptionRate != null && p.consumptionRate!.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    'Норма: ${p.consumptionRate}${p.rateUnit != null ? ' ${p.rateUnit}' : ''}',
+                    style: const TextStyle(fontSize: 12, color: Colors.black87),
+                  ),
+                ),
               const Divider(),
               Text(p.composition ?? 'Состав не указан', style: const TextStyle(fontSize: 13)),
               

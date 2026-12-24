@@ -14,6 +14,9 @@ class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._privateConstructor();
 
   static Database? _database;
+  bool _legacyProductsPriceCol = false;
+  bool _legacyOrderItemsCols = false;
+  bool _legacyOrdersTotalCol = false;
 
   // Триггер обновления базы данных (для обновления UI)
   static final ValueNotifier<int> dbUpdateTrigger = ValueNotifier<int>(0);
@@ -30,20 +33,34 @@ class DatabaseHelper {
     // Получаем или генерируем пароль для шифрования
     final password = await DbKeyManager.obtainOrCreateKey();
 
-    // Открываем базу как ПЕРВУЮ версию (version: 1)
-    return openDatabase(
+    final db = await openDatabase(
       dbPath,
       password: password,
-      version: 3, // <-- БЫЛО 1, СТАЛО 2
+      version: 5,
       onCreate: _onCreate,
-      onUpgrade: _onUpgrade, // <-- ДОБАВИТЬ ЭТО
+      onUpgrade: _onUpgrade,
       onConfigure: _onConfigure,
     );
+    await _detectLegacyColumns(db);
+    return db;
   }
 
   // ВКЛЮЧАЕМ ПОДДЕРЖКУ ВНЕШНИХ КЛЮЧЕЙ (КРИТИЧНО ДЛЯ ЦЕЛОСТНОСТИ)
   Future _onConfigure(Database db) async {
     await db.execute('PRAGMA foreign_keys = ON');
+  }
+  Future<void> _detectLegacyColumns(Database db) async {
+    final productCols = (await db.rawQuery('PRAGMA table_info(products)'))
+        .map((r) => r['name'] as String).toSet();
+    _legacyProductsPriceCol = productCols.contains('price');
+
+    final oiCols = (await db.rawQuery('PRAGMA table_info(order_items)'))
+        .map((r) => r['name'] as String).toSet();
+    _legacyOrderItemsCols = oiCols.contains('base_price') || oiCols.contains('discount_percent');
+
+    final orderCols = (await db.rawQuery('PRAGMA table_info(orders)'))
+        .map((r) => r['name'] as String).toSet();
+    _legacyOrdersTotalCol = orderCols.contains('total_amount');
   }
 
   // СОЗДАНИЕ ТАБЛИЦ С НУЛЯ
@@ -58,13 +75,14 @@ class DatabaseHelper {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL UNIQUE,
         category_id INTEGER,
+        formulation_type TEXT,
         manufacturer_id INTEGER,
         composition TEXT,
         rate_unit TEXT, 
         description TEXT,
         package TEXT,
         consumption_rate TEXT,
-        price REAL,
+        price_cents INTEGER,
         FOREIGN KEY (category_id) REFERENCES categories (id),
         FOREIGN KEY (manufacturer_id) REFERENCES manufacturers (id)
       )
@@ -97,7 +115,7 @@ class DatabaseHelper {
         client_name TEXT NOT NULL,
         order_date TEXT NOT NULL,
         status TEXT NOT NULL,
-        total_amount REAL NOT NULL,
+        total_amount_cents INTEGER,
         notes TEXT 
       )
     ''');
@@ -109,9 +127,10 @@ class DatabaseHelper {
         order_id INTEGER NOT NULL,
         product_id INTEGER,
         product_name TEXT NOT NULL,
-        base_price REAL NOT NULL,
-        discount_percent REAL NOT NULL,
+        base_price_cents INTEGER,
+        discount_bp INTEGER,
         rate REAL NOT NULL,
+        rate_unit TEXT,
         area REAL NOT NULL,
         package_unit TEXT NOT NULL,
         FOREIGN KEY (order_id) REFERENCES orders (id) ON DELETE CASCADE,
@@ -147,9 +166,7 @@ class DatabaseHelper {
 
   Future _onUpgrade(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 2) {
-      // Создаем таблицы для действующих веществ
       await db.execute('CREATE TABLE IF NOT EXISTS active_ingredients (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE)');
-      
       await db.execute('''
         CREATE TABLE IF NOT EXISTS product_active_ingredients(
           product_id INTEGER,
@@ -161,26 +178,151 @@ class DatabaseHelper {
           FOREIGN KEY (active_ingredient_id) REFERENCES active_ingredients (id) ON DELETE CASCADE
         )
       ''');
-      
       await db.execute('CREATE INDEX IF NOT EXISTS idx_prod_ai_product ON product_active_ingredients(product_id)');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_prod_ai_ai ON product_active_ingredients(active_ingredient_id)');
     }
     if (oldVersion < 3) {
       await db.execute('ALTER TABLE products ADD COLUMN rate_unit TEXT');
-      
-      // Backfill: парсим существующие consumption_rate и заполняем rate_unit
-      final rows = await db.query('products', columns: ['id', 'consumption_rate']);
-      for (var row in rows) {
-        final id = row['id'] as int;
-        final rate = row['consumption_rate'] as String?;
-        final unit = DataNormalizer.extractRateUnit(rate);
-        if (unit != null && unit.isNotEmpty) {
-          await db.update('products', {'rate_unit': unit}, where: 'id = ?', whereArgs: [id]);
+      await db.execute('ALTER TABLE products ADD COLUMN formulation_type TEXT');
+      await db.execute('ALTER TABLE order_items ADD COLUMN rate_unit TEXT');
+      await _backfillUnits(db);
+    }
+    if (oldVersion < 4) {
+      // Идемпотентная миграция: PRAGMA-проверка колонок.
+      // Нужна для промежуточных сборок (v3 без formulation_type и т.п.) и как страховка.
+      final productCols = (await db.rawQuery('PRAGMA table_info(products)'))
+          .map((r) => r['name'] as String).toSet();
+      if (!productCols.contains('rate_unit')) {
+        await db.execute('ALTER TABLE products ADD COLUMN rate_unit TEXT');
+      }
+      if (!productCols.contains('formulation_type')) {
+        await db.execute('ALTER TABLE products ADD COLUMN formulation_type TEXT');
+      }
+
+      final orderItemCols = (await db.rawQuery('PRAGMA table_info(order_items)'))
+          .map((r) => r['name'] as String).toSet();
+      if (!orderItemCols.contains('rate_unit')) {
+        await db.execute('ALTER TABLE order_items ADD COLUMN rate_unit TEXT');
+      }
+
+      await _backfillUnits(db);
+    }
+    if (oldVersion < 5) {
+      // products: price → price_cents
+      final productCols = (await db.rawQuery('PRAGMA table_info(products)'))
+          .map((r) => r['name'] as String).toSet();
+      if (!productCols.contains('price_cents')) {
+        await db.execute('ALTER TABLE products ADD COLUMN price_cents INTEGER');
+        if (productCols.contains('price')) {
+          await db.execute(
+            'UPDATE products SET price_cents = CAST(ROUND(price * 100, 4) AS INTEGER) '
+            'WHERE price IS NOT NULL'
+          );
+          try {
+            await db.execute('ALTER TABLE products DROP COLUMN price');
+          } catch (_) {
+            await db.execute('UPDATE products SET price = -7777');
+          }
+        }
+      }
+
+      // orders: total_amount → total_amount_cents
+      final orderCols = (await db.rawQuery('PRAGMA table_info(orders)'))
+          .map((r) => r['name'] as String).toSet();
+      if (!orderCols.contains('total_amount_cents')) {
+        await db.execute('ALTER TABLE orders ADD COLUMN total_amount_cents INTEGER');
+        if (orderCols.contains('total_amount')) {
+          await db.execute(
+            'UPDATE orders SET total_amount_cents = CAST(ROUND(total_amount * 100, 4) AS INTEGER) '
+            'WHERE total_amount IS NOT NULL'
+          );
+          try {
+            await db.execute('ALTER TABLE orders DROP COLUMN total_amount');
+          } catch (_) {
+            await db.execute('UPDATE orders SET total_amount = -7777');
+          }
+        }
+      }
+
+      // order_items: base_price → base_price_cents, discount_percent → discount_bp
+      final oiCols = (await db.rawQuery('PRAGMA table_info(order_items)'))
+          .map((r) => r['name'] as String).toSet();
+      if (!oiCols.contains('base_price_cents')) {
+        await db.execute('ALTER TABLE order_items ADD COLUMN base_price_cents INTEGER');
+        if (oiCols.contains('base_price')) {
+          await db.execute(
+            'UPDATE order_items SET base_price_cents = CAST(ROUND(base_price * 100, 4) AS INTEGER) '
+            'WHERE base_price IS NOT NULL'
+          );
+          try {
+            await db.execute('ALTER TABLE order_items DROP COLUMN base_price');
+          } catch (_) {
+            await db.execute('UPDATE order_items SET base_price = -7777');
+          }
+        }
+      }
+      if (!oiCols.contains('discount_bp')) {
+        await db.execute('ALTER TABLE order_items ADD COLUMN discount_bp INTEGER');
+        if (oiCols.contains('discount_percent')) {
+          await db.execute(
+            'UPDATE order_items SET discount_bp = CAST(ROUND(discount_percent * 100, 4) AS INTEGER) '
+            'WHERE discount_percent IS NOT NULL'
+          );
+          try {
+            await db.execute('ALTER TABLE order_items DROP COLUMN discount_percent');
+          } catch (_) {
+            await db.execute('UPDATE order_items SET discount_percent = -7777');
+          }
         }
       }
     }
   }
 
+  /// Идемпотентный backfill единиц и ПФ.
+  /// Вызывается из <3 и <4: в обоих случаях обновляет только те строки, где нужно.
+  Future<void> _backfillUnits(DatabaseExecutor db) async {
+    final rows = await db.query(
+      'products',
+      columns: ['id', 'consumption_rate', 'name', 'composition', 'package'],
+    );
+    for (var row in rows) {
+      final id = row['id'] as int;
+      final rate = row['consumption_rate'] as String?;
+      final name = row['name'] as String?;
+      final composition = row['composition'] as String?;
+      final package = row['package'] as String?;
+      final unit = DataNormalizer.extractRateUnit(rate);
+      final form = DataNormalizer.inferFormulationOrState(
+        name: name,
+        composition: composition,
+        rateUnit: unit,
+      );
+
+      final updates = <String, dynamic>{};
+      if (unit != null && unit.isNotEmpty) updates['rate_unit'] = unit;
+      if (form != null && form.isNotEmpty) updates['formulation_type'] = form;
+      final cleanedPackage = DataNormalizer.dedupePackageUnit(package);
+      if (cleanedPackage != package) updates['package'] = cleanedPackage;
+      final cleanedRate = DataNormalizer.stripUnitsFromRate(rate);
+      if (cleanedRate != rate) updates['consumption_rate'] = cleanedRate;
+
+      if (updates.isNotEmpty) {
+        await db.update('products', updates, where: 'id = ?', whereArgs: [id]);
+      }
+    }
+
+    await db.rawUpdate('''
+      UPDATE order_items
+      SET rate_unit = (
+        SELECT rate_unit FROM products WHERE products.id = order_items.product_id
+      )
+      WHERE product_id IS NOT NULL
+        AND rate_unit IS NULL
+        AND (
+          SELECT rate_unit FROM products WHERE products.id = order_items.product_id
+        ) IS NOT NULL
+    ''');
+  }
   // ВАЖНО: Используем DatabaseExecutor, чтобы принимать и Database, и Transaction
   Future<int> _getOrCreateId(DatabaseExecutor db, String table, String? name) async {
     if (name == null || name.trim().isEmpty) return 0; 
@@ -216,6 +358,12 @@ class DatabaseHelper {
     int catId = await _getOrCreateId(db, 'categories', product.category);
     int manId = await _getOrCreateId(db, 'manufacturers', product.manufacturer);
     final rateUnit = product.rateUnit ?? DataNormalizer.extractRateUnit(product.consumptionRate);
+    // Если форма не задана явно — пробуем вытащить из названия
+    final formType = product.formulationType ?? DataNormalizer.inferFormulationOrState(
+      name: product.name,
+      composition: product.composition,
+      rateUnit: rateUnit,
+    );
     
     final Map<String, dynamic> productMap = {
       'name': product.name,
@@ -223,14 +371,18 @@ class DatabaseHelper {
       'manufacturer_id': manId > 0 ? manId : null,
       'composition': product.composition,
       'description': product.description,
-      'package': product.package,
-      'consumption_rate': product.consumptionRate,
+      'package': DataNormalizer.dedupePackageUnit(product.package),
+      'consumption_rate': DataNormalizer.stripUnitsFromRate(product.consumptionRate),
       'rate_unit': (rateUnit != null && rateUnit.isNotEmpty) ? rateUnit : null,
-      'price': product.price,
+      'formulation_type': (formType != null && formType.isNotEmpty) ? formType : null,
+      'price_cents': product.priceCents,
     };
+    if (_legacyProductsPriceCol) {
+      productMap['price'] = -7777.0;
+    }
 
-    int productId = await db.insert('products', productMap, conflictAlgorithm: ConflictAlgorithm.replace);
-
+    int productId = await db.insert('products', productMap, conflictAlgorithm: ConflictAlgorithm.abort);
+    
     for (var culture in product.cultures) {
       int cultId = await _getOrCreateId(db, 'cultures', culture);
       await db.insert('product_cultures', {'product_id': productId, 'culture_id': cultId}, conflictAlgorithm: ConflictAlgorithm.ignore);
@@ -248,18 +400,27 @@ class DatabaseHelper {
     int catId = await _getOrCreateId(db, 'categories', product.category);
     int manId = await _getOrCreateId(db, 'manufacturers', product.manufacturer);
     final rateUnit = product.rateUnit ?? DataNormalizer.extractRateUnit(product.consumptionRate);
-
+    final formType = product.formulationType ?? DataNormalizer.inferFormulationOrState(
+      name: product.name,
+      composition: product.composition,
+      rateUnit: rateUnit,
+    );
     final Map<String, dynamic> productMap = {
       'name': product.name,
       'category_id': catId,
       'manufacturer_id': manId > 0 ? manId : null,
       'composition': product.composition,
       'description': product.description,
-      'package': product.package,
-      'consumption_rate': product.consumptionRate,
+      'package': DataNormalizer.dedupePackageUnit(product.package),
+      'consumption_rate': DataNormalizer.stripUnitsFromRate(product.consumptionRate),
       'rate_unit': (rateUnit != null && rateUnit.isNotEmpty) ? rateUnit : null,
-      'price': product.price,
+      'formulation_type': (formType != null && formType.isNotEmpty) ? formType : null,
+      'price_cents': product.priceCents,
     };
+
+    if (_legacyProductsPriceCol) {
+      productMap['price'] = -7777.0;
+    }
 
     int res = await db.update('products', productMap, where: 'id = ?', whereArgs: [product.id]);
 
@@ -399,19 +560,9 @@ class DatabaseHelper {
         final res = await txn.query('products', columns: ['id'], where: 'name = ?', whereArgs: [product.name]);
         if (res.isNotEmpty) {
           int id = res.first['id'] as int;
-          product = Product(
-            id: id,
-            name: product.name,
-            category: product.category,
-            composition: product.composition,
-            manufacturer: product.manufacturer,
-            package: product.package,
-            consumptionRate: product.consumptionRate,
-            price: product.price,
-            description: product.description,
-            cultures: product.cultures,
-            diseases: product.diseases,
-          );
+          // copyWith сохраняет rateUnit, activeIngredients, formulationType и др. поля,
+          // которые старая пересборка теряла.
+          product = product.copyWith(id: id);
           await _updateSingleProduct(txn, product);
         }
       }
@@ -487,31 +638,40 @@ class DatabaseHelper {
       final existingProducts = await txn.query('products', columns: ['id']);
       final validProductIds = existingProducts.map((row) => row['id'] as int).toSet();
 
-      final orderId = await txn.insert('orders', {
+      final orderMap = <String, dynamic>{
         'client_name': order.clientName,
         'order_date': order.orderDate.toIso8601String(),
         'status': order.status,
         'notes': order.notes,
-        'total_amount': order.totalAmount,
-      });
-      
+        'total_amount_cents': order.totalAmountCents,
+      };
+      if (_legacyOrdersTotalCol) {
+        orderMap['total_amount'] = -7777.0;
+      }
+      final orderId = await txn.insert('orders', orderMap);
+
       for (var item in order.items) {
         int? validProductId = item.productId;
-        // 2. Проверяем, существует ли он
         if (validProductId != null && !validProductIds.contains(validProductId)) {
-          validProductId = null; // Превращаем в текст
+          validProductId = null;
         }
 
-        await txn.insert('order_items', {
+        final itemMap = <String, dynamic>{
           'order_id': orderId,
           'product_id': validProductId,
           'product_name': item.productName,
-          'base_price': item.basePrice,
-          'discount_percent': item.discountPercent,
+          'base_price_cents': item.basePriceCents,
+          'discount_bp': item.discountBp,
           'rate': item.rate,
+          'rate_unit': item.rateUnit,
           'area': item.area,
           'package_unit': item.packageUnit,
-        });
+        };
+        if (_legacyOrderItemsCols) {
+          itemMap['base_price'] = -7777.0;
+          itemMap['discount_percent'] = -7777.0;
+        }
+        await txn.insert('order_items', itemMap);
       }
       return orderId;
     });
@@ -528,51 +688,62 @@ class DatabaseHelper {
   }
 
   Future<void> _executeInsertOrderWithId(DatabaseExecutor db, Order order) async {
-    await db.insert('orders', {
+    final orderMap = <String, dynamic>{
       'id': order.id,
       'client_name': order.clientName,
       'order_date': order.orderDate.toIso8601String(),
       'status': order.status,
       'notes': order.notes,
-      'total_amount': order.totalAmount,
-    });
+      'total_amount_cents': order.totalAmountCents,
+    };
+    if (_legacyOrdersTotalCol) {
+      orderMap['total_amount'] = -7777.0;
+    }
+    await db.insert('orders', orderMap);
 
-    // ОПТИМИЗАЦИЯ: получаем все существующие ID препаратов ОДИН раз
     final existingProducts = await db.query('products', columns: ['id']);
     final validProductIds = existingProducts.map((row) => row['id'] as int).toSet();
     
     for (var item in order.items) {
-      // Проверяем наличие в уже загруженном Set
       int? validProductId = item.productId;
       if (validProductId != null && !validProductIds.contains(validProductId)) {
-        validProductId = null; // Если препарата нет, сохраняем как текстовую позицию
+        validProductId = null;
       }
 
-      await db.insert('order_items', {
+      final itemMap = <String, dynamic>{
         'order_id': order.id,
         'product_id': validProductId,
         'product_name': item.productName,
-        'base_price': item.basePrice,
-        'discount_percent': item.discountPercent,
+        'base_price_cents': item.basePriceCents,
+        'discount_bp': item.discountBp,
         'rate': item.rate,
+        'rate_unit': item.rateUnit,
         'area': item.area,
         'package_unit': item.packageUnit,
-      });
+      };
+      if (_legacyOrderItemsCols) {
+        itemMap['base_price'] = -7777.0;
+        itemMap['discount_percent'] = -7777.0;
+      }
+      await db.insert('order_items', itemMap);
     }
   }
 
   Future<void> _executeUpdateOrder(DatabaseExecutor db, Order order) async {
-    await db.update('orders', {
+    final orderMap = <String, dynamic>{
       'client_name': order.clientName,
       'order_date': order.orderDate.toIso8601String(),
       'status': order.status,
       'notes': order.notes,
-      'total_amount': order.totalAmount,
-    }, where: 'id = ?', whereArgs: [order.id]);
+      'total_amount_cents': order.totalAmountCents,
+    };
+    if (_legacyOrdersTotalCol) {
+      orderMap['total_amount'] = -7777.0;
+    }
+    await db.update('orders', orderMap, where: 'id = ?', whereArgs: [order.id]);
 
     await db.delete('order_items', where: 'order_id = ?', whereArgs: [order.id]);
 
-    // ОПТИМИЗАЦИЯ: получаем все существующие ID препаратов ОДИН раз
     final existingProducts = await db.query('products', columns: ['id']);
     final validProductIds = existingProducts.map((row) => row['id'] as int).toSet();
 
@@ -582,16 +753,22 @@ class DatabaseHelper {
         validProductId = null;
       }
 
-      await db.insert('order_items', {
+      final itemMap = <String, dynamic>{
         'order_id': order.id,
         'product_id': validProductId,
         'product_name': item.productName,
-        'base_price': item.basePrice,
-        'discount_percent': item.discountPercent,
+        'base_price_cents': item.basePriceCents,
+        'discount_bp': item.discountBp,
         'rate': item.rate,
+        'rate_unit': item.rateUnit,
         'area': item.area,
         'package_unit': item.packageUnit,
-      });
+      };
+      if (_legacyOrderItemsCols) {
+        itemMap['base_price'] = -7777.0;
+        itemMap['discount_percent'] = -7777.0;
+      }
+      await db.insert('order_items', itemMap);
     }
   }
 
@@ -674,6 +851,7 @@ class DatabaseHelper {
     return await db.insert('products', {
       'name': name,
       'category_id': catId,
+      'formulation_type': DataNormalizer.inferFormulationType(name),
     });
   }
 
@@ -733,7 +911,9 @@ class DatabaseHelper {
       manufacturer: 'БАСФ',
       package: '10 л',
       consumptionRate: '1,0-1,5',
-      price: 3081.72,
+      rateUnit: 'л/га',
+      formulationType: 'СЭ',
+      priceCents: 308172,
       description: 'Демонстрационный препарат для знакомства с приложением.',
       cultures: ['Пшеница', 'Ячмень'],
       diseases: ['Ржавчина', 'Септориоз'],
@@ -751,9 +931,10 @@ class DatabaseHelper {
         OrderItem(
           productId: productId,
           productName: 'Абакус Ультра, СЭ',
-          basePrice: 3081.72,
-          discountPercent: 5.0,
+          basePriceCents: 308172,
+          discountBp: 500,
           rate: 1.5,
+          rateUnit: 'л/га',
           area: 10.0,
           packageUnit: 'л',
         )
@@ -907,21 +1088,34 @@ class DatabaseHelper {
   }
 
   /// 3. Перепривязывает позиции в заказах к новому ID препарата.
+  /// Перепривязывает позиции в заказах к новому ID препарата.
   /// Ищет по старому названию (которое было до редактирования) и обновляет ID.
-  /// Если [newName] передан, обновляет и текстовое название в заказе.
-  Future<void> relinkOrderItems(String oldName, int newProductId, {String? newName}) async {
+  /// [newName] — если передан, обновляет и текстовое название в заказе.
+  /// [newRateUnit] — заполняет rate_unit, только если он NULL (не перезаписывает явно введённое).
+  /// [newPackageUnit] — заполняет package_unit, только если он NULL или 'ед.'.
+  Future<void> relinkOrderItems(
+    String oldName,
+    int newProductId, {
+    String? newName,
+    String? newRateUnit,
+    String? newPackageUnit,
+  }) async {
     final db = await database;
+    final newNameOrNull = (newName != null && newName.trim().isNotEmpty) ? newName.trim() : null;
+    final newRateOrNull = (newRateUnit != null && newRateUnit.isNotEmpty) ? newRateUnit : null;
+    final newPackageOrNull = (newPackageUnit != null && newPackageUnit.isNotEmpty) ? newPackageUnit : null;
+
     await db.transaction((txn) async {
-      final Map<String, dynamic> updateData = {'product_id': newProductId};
-      if (newName != null && newName.trim().isNotEmpty) {
-        updateData['product_name'] = newName;
-      }
-      
-      await txn.update(
-        'order_items', 
-        updateData, 
-        where: 'product_name = ? AND product_id IS NULL', 
-        whereArgs: [oldName]
+      await txn.rawUpdate(
+        'UPDATE order_items SET '
+        'product_id = ?, '
+        'product_name = COALESCE(?, product_name), '
+        'rate_unit = COALESCE(rate_unit, ?), '
+        'package_unit = CASE '
+        '  WHEN ? IS NOT NULL AND (package_unit = ? OR package_unit IS NULL) '
+        '  THEN ? ELSE package_unit END '
+        'WHERE product_name = ? AND product_id IS NULL',
+        [newProductId, newNameOrNull, newRateOrNull, newPackageOrNull, 'ед.', newPackageOrNull, oldName],
       );
     });
   }
@@ -957,10 +1151,10 @@ class DatabaseHelper {
     return await db.rawQuery('''
       SELECT 
         oi.product_name,
-        MAX(oi.base_price) as max_price,
+        MAX(oi.base_price_cents) as max_price_cents,
         COUNT(DISTINCT oi.order_id) as order_count
       FROM order_items oi
-      WHERE oi.product_id IS NULL AND oi.base_price > 0
+      WHERE oi.product_id IS NULL AND oi.base_price_cents > 0
       GROUP BY oi.product_name
     ''');
   }

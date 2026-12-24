@@ -8,6 +8,8 @@ import 'calculator_manager.dart';
 import 'order_manager.dart';
 import '../main.dart';
 import '../utils/data_normalizer.dart';
+import '../models/units.dart';
+import '../constants/units.dart';
 
 class NeedReviewScreen extends StatefulWidget {
   final List<NeedItem> items;
@@ -36,12 +38,20 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
     final allProducts = await DatabaseHelper.instance.getAllProducts();
     _processedItems.clear(); 
 
-    // Подсчитываем частоту имен в текущем списке для поиска дубликатов
+    // Индексы существующих продуктов: exact + по нормализованному ключу
+    final Map<String, Product> existingExact = {};
+    final Map<String, Product> existingByKey = {};
+    for (final p in allProducts) {
+      existingExact[p.name] = p;
+      existingByKey.putIfAbsent(DataNormalizer.normalizeProductNameKey(p.name), () => p);
+    }
+
+    // Частота имён (по нормализованному ключу)
     final Map<String, int> nameCounts = {};
     for (var item in widget.items) {
-      final name = item.rawName.trim().toLowerCase();
-      if (name.isNotEmpty) {
-        nameCounts[name] = (nameCounts[name] ?? 0) + 1;
+      final key = DataNormalizer.normalizeProductNameKey(item.rawName);
+      if (key.isNotEmpty) {
+        nameCounts[key] = (nameCounts[key] ?? 0) + 1;
       }
     }
 
@@ -49,10 +59,16 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
       // 1. СБРОС СТАТУСОВ
       item.warning = null;
       item.error = null;
+      item.orderBlockReason = null;
       item.rateFromDb = false;
-      item.matchedProduct = null; 
+      item.matchedProduct = null;  
 
-      final nameLower = item.rawName.trim().toLowerCase();
+      // Нормализуем отображаемое имя (кроме случая relink с пустым новым именем)
+      if (widget.mode != MassInputMode.relink || item.rawName.trim().isNotEmpty) {
+        item.rawName = DataNormalizer.normalizeProductNameDisplay(item.rawName);
+      }
+
+      final nameKey = DataNormalizer.normalizeProductNameKey(item.rawName);
       
       // Нормализуем тип (приводим "Гербециды" к "Гербицид")
       if (item.type != null) {
@@ -62,7 +78,7 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
       // 2. ОБЩИЕ ПРОВЕРКИ
       // Проверка на дубликаты внутри введенного списка
       // В _processItems, заменить блок с дубликатами на:
-      if (nameCounts[nameLower] != null && nameCounts[nameLower]! > 1) {
+      if (nameCounts[nameKey] != null && nameCounts[nameKey]! > 1) {
         if (widget.mode == MassInputMode.need) {
           item.error = 'Дубликат в списке. В заказе может быть только одна позиция на препарат.';
         } else if (widget.mode == MassInputMode.catalogAdd) {
@@ -72,11 +88,13 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
         }
       }
 
-      // Поиск точного совпадения в БД
-      final existingProduct = allProducts.where((p) => p.name.trim().toLowerCase() == nameLower).firstOrNull;
+      // Поиск совпадения в БД: точное имя, затем нормализованный ключ
+      final existingProduct = existingExact[item.rawName] ?? existingByKey[nameKey];
       if (existingProduct != null) {
         item.matchedProduct = existingProduct;
       }
+
+      
 
       // 3. СПЕЦИФИЧЕСКИЕ ПРОВЕРКИ ПО РЕЖИМАМ
       if (widget.mode == MassInputMode.catalogAdd) {
@@ -85,9 +103,9 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
         }
       } 
       else if (widget.mode == MassInputMode.relink) {
-        final oldNameLower = item.oldRawName.trim().toLowerCase();
+        final oldKey = DataNormalizer.normalizeProductNameKey(item.oldRawName);
         
-        if (nameLower == oldNameLower) {
+        if (nameKey == oldKey) {
           // Имя не менялось
           if (existingProduct != null) {
             item.warning = 'Препарат найден в каталоге.';
@@ -106,8 +124,8 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
           final p = existingProduct;
 
           // Подтягиваем цену из БД, если не введена
-          if (item.price == null && p.price != null) {
-            item.price = p.price;
+          if (item.priceCents == null && p.priceCents != null) {
+            item.priceCents = p.priceCents;
           }
 
           // Предупреждение о расхождении цены
@@ -137,17 +155,28 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
               final min = double.tryParse(bounds[0]);
               final max = double.tryParse(bounds[1]);
               if (min != null && max != null && (item.rate! < min || item.rate! > max)) {
-              _addWarning(item, 'Норма ${item.rate} вне диапазона (${p.consumptionRate}).');              }
+                final unit = p.rateUnit != null ? ' ${p.rateUnit}' : '';
+                _addWarning(item, 'Норма ${item.rate} вне диапазона (${p.consumptionRate}$unit).');
+              }
             }
           }
 
-          // 3. Математическая проверка: (Норма * Площадь = Кол-во)
+           // 3. Математическая проверка: (Норма * Площадь = Кол-во)
           if (item.rate != null && item.area != null && item.quantity != null) {
             double calcQty = item.rate! * item.area!;
             if ((calcQty - item.quantity!).abs() > 0.1) { // Погрешность 0.1
-            _addWarning(item, 'Не сходится: Норма × Площадь ≠ Кол-во. Очистите лишнее поле.');
+              _addWarning(item, 'Не сходится: Норма × Площадь ≠ Кол-во. Очистите лишнее поле.');
             }
           }
+
+          // 4. Проверка совпадения единиц нормы с каталогом
+          final pUnit = p.rateUnit;
+          if (pUnit != null && pUnit.isNotEmpty && item.effectiveRateUnit != pUnit) {
+            item.orderBlockReason =
+                'Единицы нормы не совпадают с каталогом ($pUnit). '
+                'При добавлении в заказ будет активирована синхронизация с калькулятором.';
+          }
+
         }
       }
 
@@ -215,6 +244,15 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
         final p = item.matchedProduct!;
         
         if (CalculatorManager.instance.addProduct(p)) {
+          // Передаём пользовательскую норму и единицу из потребности,
+          // если они отличаются от каталожных
+          if (item.rate != null) {
+            CalculatorManager.instance.updateRate(p.id!, item.rate.toString());
+          }
+          final userUnit = item.effectiveRateUnit;
+          if (userUnit != p.rateUnit) {
+            CalculatorManager.instance.updateRateUnit(p.id!, userUnit);
+          }
           if (item.price != null && p.price != null && p.price! > 0
               && (item.price! - p.price!).abs() > 0.01) {
             final discount = ((p.price! - item.price!) / p.price!) * 100;
@@ -257,8 +295,9 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
               basePrice: basePrice,
               discountPercent: discount,
               rate: finalRate,
+              rateUnit: item.effectiveRateUnit,
               area: finalArea,
-              packageUnit: 'л',
+              packageUnit: p.derivePackageUnit(),
             ));
             addedToOrder++;
           }
@@ -272,6 +311,7 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
               basePrice: item.price ?? 0.0,
               discountPercent: 0.0,
               rate: item.rate ?? 1.0,
+              rateUnit: item.rateUnit,
               area: item.area ?? 1.0,
               packageUnit: 'ед.',
             ));
@@ -318,6 +358,170 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
     }
   }
 
+    /// Форматирует норму с единицей, если у matched-продукта она известна.
+  String _formatRateWithUnit(NeedItem item) {
+    final unit = item.matchedProduct?.rateUnit;
+    return unit != null ? '${item.rate} $unit' : '${item.rate}';
+  }
+  (double, double)? _parseCatalogRateRange(String? consumptionRate) {
+    if (consumptionRate == null || consumptionRate.isEmpty) return null;
+    final match = RegExp(r'(\d+[.,]?\d*)(?:\s*[-–—]\s*(\d+[.,]?\d*))?').firstMatch(consumptionRate);
+    if (match == null) return null;
+    final minRate = double.tryParse(match.group(1)!.replaceAll(',', '.'));
+    if (minRate == null) return null;
+    final maxStr = match.group(2);
+    final maxRate = maxStr != null ? double.tryParse(maxStr.replaceAll(',', '.')) : minRate;
+    return (minRate, maxRate ?? minRate);
+  }
+
+  void _showMassFixDialog() {
+    const tol = 0.01;
+    int rateFixCount = 0;
+    int unitFixCount = 0;
+
+    for (final item in _processedItems) {
+      final p = item.matchedProduct;
+      if (p == null) continue;
+
+      final range = _parseCatalogRateRange(p.consumptionRate);
+      if (range != null) {
+        final (minR, maxR) = range;
+        if (item.rate == null) {
+          rateFixCount++;
+        } else {
+          final r = item.rate!;
+          if (r < minR - tol || r > maxR + tol) rateFixCount++;
+          else if (maxR == minR && (r - minR).abs() > tol) rateFixCount++;
+        }
+      }
+
+      if (p.rateUnit != null && p.rateUnit!.isNotEmpty) {
+        if (item.rateUnit != p.rateUnit) unitFixCount++;
+      }
+    }
+
+    bool fixRate = false;
+    bool fixUnit = false;
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          return AlertDialog(
+            titlePadding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+            title: Row(
+              children: [
+                const Expanded(
+                  child: Text('Исправить норму?', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 20),
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  onPressed: () => Navigator.pop(ctx),
+                ),
+              ],
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'При подтверждении данные будут исправлены в соответствии со значениями в каталоге.',
+                  style: TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                CheckboxListTile(
+                  title: Text('Значение нормы расхода (препаратов: $rateFixCount)'),
+                  value: fixRate,
+                  onChanged: (v) => setDialogState(() => fixRate = v ?? false),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                ),
+                CheckboxListTile(
+                  title: Text('Единицы измерения нормы расхода (препаратов: $unitFixCount)'),
+                  value: fixUnit,
+                  onChanged: (v) => setDialogState(() => fixUnit = v ?? false),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                ),
+              ],
+            ),
+            actions: [
+              ElevatedButton(
+                onPressed: (fixRate || fixUnit)
+                    ? () async {
+                        Navigator.pop(ctx);
+                        await _applyMassFix(fixRate: fixRate, fixUnit: fixUnit);
+                      }
+                    : null,
+                child: const Text('Подтвердить'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _applyMassFix({required bool fixRate, required bool fixUnit}) async {
+    const tol = 0.01;
+    int fixedCount = 0;
+
+    for (final item in _processedItems) {
+      final p = item.matchedProduct;
+      if (p == null) continue;
+      bool changed = false;
+
+      if (fixRate) {
+        final range = _parseCatalogRateRange(p.consumptionRate);
+        if (range != null) {
+          final (minR, maxR) = range;
+          if (item.rate == null) {
+            item.rate = minR;
+            changed = true;
+          } else {
+            final r = item.rate!;
+            if (r < minR - tol) {
+              item.rate = minR;
+              changed = true;
+            } else if (r > maxR + tol) {
+              item.rate = maxR;
+              changed = true;
+            } else if (maxR == minR && (r - minR).abs() > tol) {
+              item.rate = minR;
+              changed = true;
+            }
+          }
+        }
+      }
+
+      if (fixUnit) {
+        if (p.rateUnit != null && p.rateUnit!.isNotEmpty) {
+          if (item.rateUnit != p.rateUnit) {
+            item.rateUnit = p.rateUnit;
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) fixedCount++;
+    }
+
+    if (fixedCount > 0) {
+      await _processItems();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Исправлено препаратов: $fixedCount'), backgroundColor: Colors.green),
+        );
+      }
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Нечего исправлять')),
+      );
+    }
+  }
+
   Future<void> _submitAction() async {
     if (widget.mode != MassInputMode.catalogAdd && widget.mode != MassInputMode.relink) {
       return;
@@ -345,9 +549,11 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
         final newProducts = <Product>[];
         for (var item in toProcess) {
           newProducts.add(Product(
-            name: item.rawName.trim(),
+            name: DataNormalizer.normalizeProductNameDisplay(item.rawName),
             category: item.type ?? 'Другое',
             price: item.price,
+            // formulationType не передаём: inferFormulationOrState в _insertSingleProduct
+             // выведет ПФ из названия, если она там есть.
           ));
           createdNames.add(item.rawName.trim());
         }
@@ -363,18 +569,22 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
             final affected = allUnlinkedOrders[item.oldRawName] ?? [];
             affectedOrderClients.addAll(affected);
 
+            final mp = item.matchedProduct!;
             await DatabaseHelper.instance.relinkOrderItems(
               item.oldRawName,
-              item.matchedProduct!.id!,
-              newName: item.rawName,
+              mp.id!,
+              newName: DataNormalizer.normalizeProductNameDisplay(item.rawName),
+              newRateUnit: mp.rateUnit,
+              newPackageUnit: mp.derivePackageUnit(),
             );
             linkedNames.add('${item.oldRawName} → ${item.matchedProduct!.name}');
           } else {
             // Новый препарат — создаём и привязываем
             final product = Product(
-              name: item.rawName.trim(),
+              name: DataNormalizer.normalizeProductNameDisplay(item.rawName),
               category: item.type ?? 'Другое',
               price: item.price,
+              // formulationType не передаём: _insertSingleProduct выведет ПФ из названия
             );
             final newId = await DatabaseHelper.instance.insertProduct(product);
 
@@ -384,7 +594,7 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
             await DatabaseHelper.instance.relinkOrderItems(
               item.oldRawName,
               newId,
-              newName: item.rawName,
+              newName: DataNormalizer.normalizeProductNameDisplay(item.rawName),
             );
             createdNames.add(item.rawName.trim());
           }
@@ -402,6 +612,11 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
         if (fresh != null) {
           OrderManager.instance.setActiveOrder(fresh); // Обновляем данные в памяти
         }
+      }
+
+      if (OrderManager.instance.isSyncedWithCalculator.value && currentActive != null) {
+        final updatedItems = OrderManager.instance.activeOrder.value?.items ?? [];
+        CalculatorManager.instance.syncWithOrderItems(updatedItems);
       }
 
       // === ОТЧЁТ ПОСЛЕ СОХРАНЕНИЯ ===
@@ -509,10 +724,21 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
     if (_isLoading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
 
     bool hasUnmatched = _processedItems.any((i) => !i.isMatched);
-    bool hasErrors = _processedItems.any((i) => i.error != null);   
+    bool hasErrors = _processedItems.any((i) => i.error != null);
+    bool hasOrderBlock = _processedItems.any((i) => i.orderBlockReason != null);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Проверка данных')),
+      appBar: AppBar(
+        title: const Text('Проверка данных'),
+        actions: [
+          if (widget.mode == MassInputMode.need)
+            IconButton(
+              icon: const Icon(Icons.auto_fix_high),
+              tooltip: 'Массовые правки нормы',
+              onPressed: _showMassFixDialog,
+            ),
+        ],
+      ),
       body: Column(
         children: [
           Expanded(
@@ -560,7 +786,7 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
                         if (item.rate != null) 
                           Row(
                             children: [
-                              Text('Норма: ${item.rate}'),
+                              Text('Норма: ${item.rate}${item.matchedProduct?.rateUnit != null ? ' ${item.matchedProduct!.rateUnit}' : ''}'),
                               if (item.rateFromDb)
                                 const Text(' (из БД)', style: TextStyle(fontStyle: FontStyle.italic, color: Colors.blue, fontSize: 12)),
                             ],
@@ -582,8 +808,8 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
                                 ),
                             ],
                           ),
-                        if (item.area != null) Text('Площадь: ${item.area} га'),
-                        if (item.quantity != null) Text('Кол-во: ${item.quantity}'),
+                        if (item.area != null) Text('${item.areaLabel}: ${item.area}'),
+                        if (item.quantity != null) Text('${item.quantityLabel}: ${item.quantity}'),
                         
                         if (item.error != null)
                           Padding(
@@ -601,6 +827,16 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
                               )
                             ),
                           ),
+                        if (item.orderBlockReason != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Text(
+                              item.orderBlockReason!,
+                              style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+
+
                       ],
                     ),
                   ),
@@ -624,7 +860,14 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
                       style: TextStyle(color: Colors.red, fontSize: 12),
                     ),
                   ),
-                
+                if (widget.mode == MassInputMode.need && hasOrderBlock)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 8.0),
+                    child: Text(
+                      'Единицы нормы не совпадают с каталогом. Кнопка «В калькулятор» недоступна — используйте «В заказ» (с автоматической синхронизацией).',
+                      style: TextStyle(color: Colors.red, fontSize: 12, fontWeight: FontWeight.bold),
+                    ),
+                  ),
                 // УНИВЕРСАЛЬНЫЙ РЯД КНОПОК
                 Row(
                   children: [
@@ -649,7 +892,7 @@ class _NeedReviewScreenState extends State<NeedReviewScreen> {
                     if (widget.mode == MassInputMode.need) ...[
                       Expanded(
                         child: ElevatedButton(
-                          onPressed: hasErrors ? null : () {
+                          onPressed: (hasErrors || hasOrderBlock) ? null : () {
                             if (hasUnmatched) {
                               showDialog(context: context, builder: (ctx) => AlertDialog(
                                 title: const Text('Внимание'),

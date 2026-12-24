@@ -2,6 +2,7 @@
 import 'package:flutter/material.dart';
 import '../models/need_item.dart';
 import '../services/need_import_service.dart';
+import '../utils/formula_guard.dart';
 
 class NeedMappingScreen extends StatefulWidget {
   /// Список распознанных листов из NeedImportService.parseExcel()
@@ -19,13 +20,15 @@ class _NeedMappingScreenState extends State<NeedMappingScreen> {
   final Map<int, Map<String, int?>> _mappings = {};
 
   static const List<String> _fields = [
-    'name', 'rate', 'area', 'quantity', 'price'
+    'name', 'type', 'rate', 'unit', 'area', 'quantity', 'price'
   ];
 
   static const Map<String, String> _labels = {
     'name': 'Наименование (обязательно)',
+    'type': 'Тип препарата',
     'rate': 'Норма расхода',
-    'area': 'Площадь, га',
+    'unit': 'Единица измерения нормы',
+    'area': 'Площадь / объём',
     'quantity': 'Количество',
     'price': 'Цена',
   };
@@ -61,39 +64,68 @@ class _NeedMappingScreenState extends State<NeedMappingScreen> {
     }
   }
 
-  void _proceed() {
-    List<NeedItem> finalItems = []; // <-- Убрали final
+  Future<void> _proceed() async {
+    List<NeedItem> finalItems = [];
     bool hasError = false;
     String errorMsg = '';
 
+    // 1. Сканируем формулы на всех листах (только по выбранным колонкам)
+    final allIssues = <FormulaIssue>[];
     for (int i = 0; i < widget.parsedSheets.length; i++) {
       final mapping = _mappings[i]!;
       final sheetData = widget.parsedSheets[i];
-      
+      final dataRows = sheetData['dataRows'] as List<dynamic>;
+      final headers = List<String>.from(sheetData['headers']);
+      final sheetName = sheetData['sheetName'] as String;
+      allIssues.addAll(FormulaGuard.scanRows(
+        dataRows,
+        sheetName: sheetName,
+        selectedColumns: mapping,
+        headerLabels: headers,
+        nameColumnIndex: mapping['name'],
+      ));
+    }
+
+    bool readFormulas = true;
+    Set<String> clearFormulaCells = {};
+    if (allIssues.isNotEmpty) {
+      final decision = await FormulaGuard.showFormulaDialog(context, allIssues);
+      if (decision == null) return; // остаёмся в маппинге
+      readFormulas = decision.readValues;
+      clearFormulaCells = decision.clearCells;
+    }
+
+    // 2. Сборка позиций
+    for (int i = 0; i < widget.parsedSheets.length; i++) {
+      final mapping = _mappings[i]!;
+      final sheetData = widget.parsedSheets[i];
       final dataRows = sheetData['dataRows'] as List<dynamic>;
       if (dataRows.isEmpty) continue;
 
       if (mapping['name'] == null) {
         hasError = true;
         errorMsg = 'Выберите колонку "Наименование" для листа "${sheetData['sheetName']}"';
-        break; 
+        break;
       }
 
       final sheetItems = NeedImportService.buildItems(
         dataRows,
-        mapping.cast<String, int>(),
+        mapping,
+        sheetName: sheetData['sheetName'] as String,
+        readFormulas: readFormulas,
+        clearFormulaCells: clearFormulaCells,
       );
-      
+
       finalItems.addAll(sheetItems);
     }
 
-    // 1. СНАЧАЛА проверяем ошибки
     if (hasError) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(errorMsg), backgroundColor: Colors.red));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(errorMsg), backgroundColor: Colors.red),
+      );
       return;
     }
 
-    // 2. Потом проверяем, что данные вообще есть
     if (finalItems.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -105,9 +137,8 @@ class _NeedMappingScreenState extends State<NeedMappingScreen> {
       return;
     }
 
-    // 3. Дедупликация между листами
     final (uniqueItems, duplicates) = NeedImportService.deduplicateAcrossSheets(finalItems);
-    finalItems = uniqueItems; // Теперь это сработает, так как List не final
+    finalItems = uniqueItems;
 
     if (duplicates.isNotEmpty && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -121,7 +152,6 @@ class _NeedMappingScreenState extends State<NeedMappingScreen> {
       ));
     }
 
-    // 4. Возвращаем готовый список
     Navigator.pop(context, finalItems);
   }
 

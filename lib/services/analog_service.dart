@@ -3,6 +3,7 @@ import '../models/product.dart';
 import '../database/database_helper.dart';
 import '../utils/data_normalizer.dart';
 import '../screens/analog_manager.dart';
+import '../constants/units.dart';
 
 class AnalogService {
   static const List<String> _antidotes = [
@@ -80,13 +81,36 @@ class AnalogService {
       if (candAi.isEmpty) continue;
 
       final unitsCompatible = RateUnitClassifier.areCompatible(target.rateUnit, p.rateUnit);
+      // Сравниваем базисы концентрации по всем совпавшим ДВ
+      // Форма target — из названия (реальная ПФ), иначе служебное состояние по единице нормы
+      final targetForm = DataNormalizer.inferFormulationType(target.name)
+          ?? DataNormalizer.inferAggregateStateFromUnits(target.rateUnit);
 
+      bool basisCompatible = true;
+      for (var key in targetRawConc.keys) {
+        if (!candAi.containsKey(key)) continue;
+        final tIng = target.ingredients.firstWhere(
+          (i) => i.name.trim().toLowerCase() == key,
+          orElse: () => AnalogIngredient(),
+        );
+        final cIng = candIngredients.firstWhere(
+          (ci) => (ci['substance'] ?? '').trim().toLowerCase() == key,
+          orElse: () => {'substance': '', 'qty': '', 'unit': ''},
+        );
+        final tUnit = (tIng.unit).toLowerCase();
+        final cUnit = (cIng['unit'] ?? '').toLowerCase();
+        final tBasis = _basisOf(tUnit, targetForm);
+        final cBasis = _basisOf(cUnit, p.formulationType);
+        if (tBasis != cBasis) { basisCompatible = false; break; }
+      }
+      
       final matchLevel = _analyzeMatch(
         targetAiPerHa,
         targetRawConc,
         candAi,
         targetRate,
         unitsCompatible: unitsCompatible,
+        concentrationBasisCompatible: basisCompatible,
       );
       
       if (matchLevel != null) {
@@ -124,6 +148,22 @@ class AnalogService {
     return AnalogSearchResult(target: target, matches: results);
   }
 
+  static String _basisOf(String unit, String? formulationType) {
+    if (unit.contains('/л')) return 'perVolume';
+    if (unit.contains('/кг')) return 'perMass';
+    if (unit.contains('таб')) return 'perTablet';
+    if (unit == '%' || unit.isEmpty) {
+      final f = (formulationType ?? '').toUpperCase();
+      if (f == UnitConstants.stateLiquid) return 'percentVol';
+      if (f == UnitConstants.stateSolid)  return 'percentMass';
+      if (f == UnitConstants.stateTablet) return 'perTablet';
+      if (UnitConstants.liquidFormulations.contains(f)) return 'percentVol';
+      if (UnitConstants.solidFormulations.contains(f))  return 'percentMass';
+      if (UnitConstants.tabletFormulations.contains(f)) return 'perTablet';
+    }
+    return 'unknown';
+  }
+
   /// Сравнение типов с нормализацией и fallback для нестандартных категорий
   static bool _typesMatch(String dbType, String targetType) {
     final norm1 = DataNormalizer.normalizeProductType(dbType);
@@ -144,7 +184,10 @@ class AnalogService {
     Map<String, double> candAi,
     double targetRate, {
     required bool unitsCompatible,
+    required bool concentrationBasisCompatible,
+    
   }) {
+
     final targetKeys = targetAi.keys.toSet();
     final candKeys = candAi.keys.toSet();
     final isFullSetMatch =
@@ -155,14 +198,16 @@ class AnalogService {
     if (matchingKeys.isEmpty) return null;
 
     // Все ДВ совпадают, но единицы не сравнимы — partialUncomparable
-    if (isFullSetMatch && !unitsCompatible) {
+    if (isFullSetMatch && (!unitsCompatible || !concentrationBasisCompatible)) {
       return _MatchResult(
         level: AnalogMatchLevel.partialUncomparable,
         matchingIngredients: matchingKeys.toList(),
-        reason: 'Единицы нормы расхода не совместимы (у исходного и кандидата разные)',
+        reason: !unitsCompatible
+            ? 'Единицы нормы расхода не совместимы'
+            : 'Базисы концентрации не совпадают (г/л vs г/кг)',
       );
     }
-
+    
     if (isFullSetMatch && unitsCompatible) {
       bool allConcMatch = true;
       bool allRatesEqual = true;
@@ -344,6 +389,8 @@ enum RateUnitCategory {
   volumePerWeight,   // л/т, мл/т
   massPerWeight,     // кг/т, г/т, мг/т
   unknown,
+  massPerVolume,   // г/м³, кг/м³
+  volumePerVolume, // мл/м³ (на всякий случай, редко)
 }
 
 class RateUnitClassifier {
@@ -355,6 +402,14 @@ class RateUnitClassifier {
     if (u.contains('/га')) {
       if (isVolume) return RateUnitCategory.volumePerArea;
       if (isMass) return RateUnitCategory.massPerArea;
+    }
+    if (u.contains('/м²') || u.contains('/м2') || u.contains('/кв.м')) {
+      if (isVolume) return RateUnitCategory.volumePerArea;
+      if (isMass) return RateUnitCategory.massPerArea;
+    }
+    if (u.contains('/м³') || u.contains('/м3')) {
+      if (isMass) return RateUnitCategory.massPerVolume;
+      if (isVolume) return RateUnitCategory.volumePerVolume;
     }
     if (u.contains('/т')) {
       if (isVolume) return RateUnitCategory.volumePerWeight;

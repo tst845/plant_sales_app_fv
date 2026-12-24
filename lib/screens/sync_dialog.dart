@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../models/order.dart';
 import 'calculator_manager.dart';
+import '../utils/money.dart';
 
 class SyncDialog extends StatefulWidget {
   final List<CalcItem> calcItems;
@@ -35,7 +36,8 @@ class _SyncDialogState extends State<SyncDialog> {
         // Проверяем, есть ли расхождения в площади, норме или скидке (допуск 0.01)
         bool isDifferent = (c.area - o.area).abs() > 0.01 ||
                            (c.rate - o.rate).abs() > 0.01 ||
-                           ((c.percent ?? 0.0) - o.discountPercent).abs() > 0.01;
+                           (c.discountBp ?? 0) != o.discountBp ||
+                           c.rateUnit != o.rateUnit;
         if (isDifferent) {
           conflictsCalc.add(c);
           conflictsOrder.add(o);
@@ -81,7 +83,7 @@ class _SyncDialogState extends State<SyncDialog> {
                               Text('Калькулятор', style: TextStyle(fontWeight: useCalc ? FontWeight.bold : FontWeight.normal, color: useCalc ? Colors.green : Colors.grey)),
                               Switch(
                                 value: useCalc,
-                                activeColor: Colors.green,
+                                activeThumbColor: Colors.green,
                                 onChanged: (val) => setState(() => conflictChoices[c.productId] = val),
                               ),
                               Text('Заказ', style: TextStyle(fontWeight: !useCalc ? FontWeight.bold : FontWeight.normal, color: !useCalc ? Colors.blue : Colors.grey)),
@@ -89,8 +91,8 @@ class _SyncDialogState extends State<SyncDialog> {
                           ),
                           Text(
                             useCalc 
-                              ? 'Площадь: ${c.area} га, Норма: ${c.rate}, Скидка: ${c.percent ?? 0}%'
-                              : 'Площадь: ${o.area} га, Норма: ${o.rate}, Скидка: ${o.discountPercent}%',
+                              ? 'Площадь: ${c.area} ${c.displayDenominator ?? ''}, Норма: ${c.rate} ${c.rateUnit ?? ''}, Скидка: ${Money.formatBp(c.discountBp ?? 0)}%'
+                              : 'Площадь: ${o.area} ${o.rateUnit != null ? o.rateUnit!.split('/').last : ''}, Норма: ${o.rate} ${o.rateUnit ?? ''}, Скидка: ${Money.formatBp(o.discountBp)}%',
                             style: const TextStyle(fontSize: 12, color: Colors.blueGrey),
                           )
                         ],
@@ -171,13 +173,14 @@ class _SyncDialogState extends State<SyncDialog> {
 
   OrderItem _toOrderItem(CalcItem c) {
     return OrderItem(
-      productId: c.productId,
+      productId: c.productId == 0 ? null : c.productId,
       productName: c.name,
-      basePrice: c.basePrice,
-      discountPercent: c.percent ?? 0.0,
+      basePriceCents: c.basePriceCents,
+      discountBp: c.discountBp ?? 0,
       rate: c.rate,
+      rateUnit: c.rateUnit,
       area: c.area,
-      packageUnit: c.packageUnit,
+      packageUnit: c.basePriceUnit ?? 'ед.',
     );
   }
 }

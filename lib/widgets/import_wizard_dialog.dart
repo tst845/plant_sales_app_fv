@@ -1,6 +1,7 @@
 // lib\widgets\import_wizard_dialog.dart
 import 'package:flutter/material.dart';
-import 'package:excel/excel.dart' hide Border;
+// import 'package:excel/excel.dart' hide Border;
+import 'package:excel_plus/excel_plus.dart' hide Border;
 import 'package:file_picker/file_picker.dart';
 import 'dart:io';
 
@@ -9,6 +10,7 @@ import '../models/import_state.dart';
 import '../services/import_service.dart';
 import '../database/database_helper.dart';
 import '../utils/data_normalizer.dart';
+import '../utils/formula_guard.dart';
 
 class ImportWizardDialog extends StatefulWidget {
   final String? initialFilePath;
@@ -57,7 +59,25 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       }
 
       final bytes = await File(filePath!).readAsBytes();
-      _excel = Excel.decodeBytes(bytes);
+      try {
+        _excel = Excel.decodeBytes(bytes);
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Не удалось прочитать файл Excel. Возможно, он повреждён или сохранён '
+                'в неподдерживаемом приложении. Сохраните его заново в Microsoft Excel '
+                'и повторите импорт.',
+              ),
+              backgroundColor: Colors.red,
+              duration: Duration(seconds: 6),
+            ),
+          );
+          Navigator.pop(context);
+        }
+        return;
+      }
 
       final dbData = await DatabaseHelper.instance.getUniqueCulturesAndDiseases();
       _knownCultures = dbData['cultures'] ?? [];
@@ -81,9 +101,15 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
   }
 
   // === НАВИГАЦИЯ ===
-  void _nextStep() {
+  Future<void> _nextStep() async {
     if (_currentStep == ImportStep.columns) {
-      _processSheets(); 
+      final ok = await _checkFormulas();
+      if (!ok) return; // отмена — остаёмся на колонках
+      await _processSheets();
+      return;
+    }
+    if (_currentStep == ImportStep.problems) {
+      await _handleProblemsAction();
       return;
     }
 
@@ -91,9 +117,6 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       switch (_currentStep) {
         case ImportStep.sheets:
           _currentStep = ImportStep.columns;
-          break;
-        case ImportStep.columns:
-          _currentStep = ImportStep.emptyCells;
           break;
         case ImportStep.emptyCells:
           _currentStep = _state!.problematicTypes.isNotEmpty
@@ -125,8 +148,13 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
         case ImportStep.columns:
           _currentStep = ImportStep.sheets;
           break;
-        case ImportStep.emptyCells:
+        case ImportStep.problems:
           _currentStep = ImportStep.columns;
+          break;
+        case ImportStep.emptyCells:
+          _currentStep = (_state!.hasReadProblems && _state!.readProblemAction == null)
+              ? ImportStep.problems
+              : ImportStep.columns;
           break;
         case ImportStep.types:
           _currentStep = ImportStep.emptyCells;
@@ -161,6 +189,9 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       }
       return true;
     }
+    if (_currentStep == ImportStep.problems) {
+      return _state!.readProblemAction != null;
+    }
     if (_currentStep == ImportStep.types) {
       for (var raw in _state!.problematicTypes) {
         if (raw.isEmpty) {
@@ -174,63 +205,131 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
 
   // === ЛОГИКА ПАРСИНГА И ДУБЛЕЙ ===
   Future<void> _processSheets() async {
-    setState(() {
-      _isBusy = true;
-      _busyMessage = 'Анализ данных и поиск дублей...';
-    });
+    int totalRows = 0;
+    for (var sheetName in _state!.selectedSheets) {
+      totalRows += _state!.configs[sheetName]?.dataRows.length ?? 0;
+    }
+    final showBusy = totalRows > 50;
+
+    if (showBusy) {
+      setState(() {
+        _isBusy = true;
+        _busyMessage = 'Анализ данных и поиск дублей...';
+      });
+      await WidgetsBinding.instance.endOfFrame;
+    }
 
     try {
+      _state!.parsedRows.clear();
       _state!.parsedProducts.clear();
       _state!.sheetStats.clear();
-      _state!.duplicateVariantIndexes.clear(); 
-      _state!.duplicatePriorities.clear(); 
-      _state!.typeMappings.clear();     // <-- добавить
-      _state!.problematicTypes.clear(); // <-- добавить (для чистоты)
-      
-      final Map<Product, String> productSourceSheet = {}; // Для поиска дублей
+      _state!.duplicateVariantIndexes.clear();
+      _state!.duplicatePriorities.clear();
+      _state!.typeMappings.clear();
+      _state!.problematicTypes.clear();
+      _state!.readProblemAction = null;
+      _state!.ignoredProblemsCount = 0;
+      _state!.savedWithEmptyCount = 0;
 
       for (var sheetName in _state!.selectedSheets) {
         final config = _state!.configs[sheetName];
         if (config == null) {
-          _state!.sheetStats[sheetName] = SheetStats(); // пустая статистика
+          _state!.sheetStats[sheetName] = SheetStats();
           continue;
         }
         final stats = SheetStats();
-        
-        final products = ImportService.parseSheet(
+        final rows = await ImportService.parseSheet(
           config,
           stats,
           knownCultures: _knownCultures,
           knownDiseases: _knownDiseases,
           knownActiveIngredients: _knownActiveIngredients,
           ignoreEmptyCells: _state!.ignoreEmptyCells,
+          readFormulas: _state!.readFormulas,
+          clearFormulaCells: _state!.clearFormulaCells,
         );
-
-        _state!.parsedProducts.addAll(products);
+        _state!.parsedRows.addAll(rows);
         _state!.sheetStats[sheetName] = stats;
-        
-        for (var p in products) {
-          productSourceSheet[p] = sheetName;
+        await Future.delayed(Duration.zero);
+      }
+
+      if (_state!.hasReadProblems) {
+        setState(() {
+          _isBusy = false;
+          _currentStep = ImportStep.problems;
+        });
+      } else {
+        // Нет проблем — сразу дубли/типы. Спиннер остаётся (если был).
+        await _finalizeParse(action: null);
+      }
+    } catch (e) {
+      setState(() => _isBusy = false);
+      if (mounted) {
+        await showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Ошибка анализа'),
+            content: SingleChildScrollView(child: Text('$e')),
+            actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _finalizeParse({ReadProblemAction? action}) async {
+    final rows = _state!.parsedRows;
+    final showBusy = rows.length > 50;
+
+    if (showBusy) {
+      setState(() {
+        _isBusy = true;
+        _busyMessage = 'Обработка данных и поиск дублей...';
+      });
+      await WidgetsBinding.instance.endOfFrame;
+    }
+
+    try {
+      final products = <Product>[];
+      final productSourceSheet = <Product, String>{};
+      int ignored = 0;
+      int saved = 0;
+
+      for (final row in rows) {
+        if (!row.hasProblems) {
+          products.add(row.product);
+          productSourceSheet[row.product] = row.sheetName;
+        } else if (action == ReadProblemAction.saveEmpty) {
+          final cleaned = _clearProblemFields(row);
+          products.add(cleaned);
+          productSourceSheet[cleaned] = row.sheetName;
+          saved++;
+        } else {
+          ignored++;
         }
       }
 
-      // Поиск дублей
-      _state!.duplicates = ImportService.findDuplicates(_state!.parsedProducts, productSourceSheet);
+      _state!.ignoredProblemsCount = ignored;
+      _state!.savedWithEmptyCount = saved;
 
-      // Применяем слияние к общему списку
-      final List<Product> finalProducts = [];
-      final Map<String, DuplicateGroup> dupMap = {for (var d in _state!.duplicates) d.normalizedName: d};
-      
-      final Set<String> processedDups = {};
+      // Дубли
+      final duplicates = ImportService.findDuplicates(products, productSourceSheet);
+      _state!.duplicates = duplicates;
 
-      for (var p in _state!.parsedProducts) {
-        final normName = p.name.trim().toLowerCase();
+      final finalProducts = <Product>[];
+      final dupMap = {for (var d in duplicates) d.normalizedName: d};
+      final processedDups = <String>{};
+
+      int mergeIdx = 0;
+      for (var p in products) {
+        if (mergeIdx % 100 == 0) await Future.delayed(Duration.zero);
+        mergeIdx++;
+
+        final normName = DataNormalizer.normalizeProductNameKey(p.name);
         if (dupMap.containsKey(normName)) {
           if (!processedDups.contains(normName)) {
-            // Приоритет по умолчанию — лист, где препарат встретился впервые
             final prioritySheet = productSourceSheet[p]!;
             _state!.duplicatePriorities[normName] = prioritySheet;
-            
             final merged = ImportService.mergeDuplicates(dupMap[normName]!, prioritySheet);
             finalProducts.add(merged);
             processedDups.add(normName);
@@ -241,13 +340,11 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       }
       _state!.parsedProducts = finalProducts;
 
-      // Собираем проблемные типы
-      final Set<String> probTypes = {};
+      // Проблемные типы
+      final probTypes = <String>{};
       for (var p in _state!.parsedProducts) {
         final norm = DataNormalizer.normalizeProductType(p.category);
-        if (norm == 'Другое') {
-          probTypes.add(p.category);
-        }
+        if (norm == 'Другое') probTypes.add(p.category);
       }
       _state!.problematicTypes = probTypes.toList()..sort();
 
@@ -257,8 +354,42 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       });
     } catch (e) {
       setState(() => _isBusy = false);
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка анализа: $e')));
+      if (mounted) {
+        await showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Ошибка обработки'),
+            content: SingleChildScrollView(child: Text('$e')),
+            actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+          ),
+        );
+      }
     }
+  }
+
+  Product _clearProblemFields(ParsedRow row) {
+    final p = row.product;
+    final fields = row.problems.map((pr) => pr.field).toSet();
+    return Product(
+      id: p.id,
+      name: p.name,
+      category: p.category,
+      composition: fields.contains('composition') ? null : p.composition,
+      manufacturer: p.manufacturer,
+      package: p.package,
+      consumptionRate: fields.contains('rate') ? null : p.consumptionRate,
+      rateUnit: (fields.contains('rate') || fields.contains('rate_unit')) ? null : p.rateUnit,
+      formulationType: p.formulationType,
+      aggregateState: p.aggregateState,
+      rateInBaseUnit: p.rateInBaseUnit,
+      rateUnitIsComparable: p.rateUnitIsComparable,
+      unitConflicts: p.unitConflicts,
+      price: fields.contains('price') ? null : p.price,
+      description: p.description,
+      cultures: p.cultures,
+      diseases: p.diseases,
+      activeIngredients: fields.contains('composition') ? const [] : p.activeIngredients,
+    );
   }
 
   Future<void> _processImport() async {
@@ -278,10 +409,41 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       });
     } catch (e) {
       setState(() => _isBusy = false);
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ошибка сохранения: $e')));
+      if (mounted) {
+        await showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Ошибка сохранения'),
+            content: SingleChildScrollView(child: Text('$e')),
+            actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
+          ),
+        );
+      }
     }
   }
+  Future<bool> _checkFormulas() async {
+    final issues = <FormulaIssue>[];
+    for (final sheetName in _state!.selectedSheets) {
+      final config = _state!.configs[sheetName];
+      if (config == null) continue;
+      final sheetIssues = FormulaGuard.scanRows(
+        config.dataRows,
+        sheetName: sheetName,
+        selectedColumns: config.selectedColumns,
+        headerLabels: config.headerLabels,
+        nameColumnIndex: config.selectedColumns['name'],
+      );
+      issues.addAll(sheetIssues);
+    }
+    if (issues.isEmpty) return true;
 
+    final decision = await FormulaGuard.showFormulaDialog(context, issues);
+    if (decision == null) return false;
+
+    _state!.readFormulas = decision.readValues;
+    _state!.clearFormulaCells = decision.clearCells;
+    return true;
+  }
   // === UI ===
   @override
   Widget build(BuildContext context) {
@@ -361,6 +523,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       case ImportStep.mode: return 'Шаг 5: Режим импорта';
       case ImportStep.report: return 'Импорт завершен';
       case ImportStep.types: return 'Выберите характер действия';
+      case ImportStep.problems: return 'Проблемы с чтением';
     }
   }
 
@@ -373,6 +536,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
       case ImportStep.mode: return _buildModeStep();
       case ImportStep.report: return _buildReportStep();
       case ImportStep.types: return _buildTypesStep();
+      case ImportStep.problems: return _buildProblemsStep();
     }
   }
 
@@ -505,18 +669,19 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
             margin: const EdgeInsets.only(bottom: 12),
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: Colors.red.shade100,
-              border: Border.all(color: Colors.red),
+              color: Colors.orange.shade100,
+              border: Border.all(color: Colors.orange),
               borderRadius: BorderRadius.circular(8),
             ),
             child: Row(
               children: [
-                const Icon(Icons.warning, color: Colors.red),
+                Icon(Icons.warning_amber_rounded, color: Colors.orange.shade800),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'На листах ${missingCategorySheets.join(", ")} не выбрана колонка "Категория". Новые препараты с этих листов не смогут добавиться в БД.',
-                    style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold),
+                    'На листах ${missingCategorySheets.join(", ")} не выбрана колонка «Категория». '
+                    'Все препараты с этих листов получат пустой тип — на шаге «Типы» нужно будет указать один общий тип для них.',
+                    style: TextStyle(color: Colors.orange.shade900, fontWeight: FontWeight.bold),
                   ),
                 ),
               ],
@@ -557,69 +722,88 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
 
   Widget _buildSheetConfig(SheetConfig config) {
     final labels = {
-      'name': 'Название', 
-      'category': 'Категория', 
-      'composition': 'Состав', 
-      'manufacturer': 'Производитель', 
-      'package': 'Упаковка', 
-      'rate': 'Норма расхода', 
-      'price': 'Цена', 
-      'description': 'Описание', 
-      'cultures': 'Культуры', 
+      'name': 'Название',
+      'category': 'Категория',
+      'composition': 'Состав',
+      'manufacturer': 'Производитель',
+      'package': 'Упаковка',
+      'rate': 'Норма расхода',
+      'price': 'Цена',
+      'description': 'Описание',
+      'cultures': 'Культуры',
       'diseases': 'Болезни',
-      'unit': 'Единица измерения', 
+      'unit': 'Единица измерения',
     };
+
+    // Все колонки листа — для любого поля (не только распознанные)
+    final allColumnItems = List.generate(
+      config.headerLabels.length,
+      (i) => DropdownMenuItem<int?>(
+        value: i,
+        child: Text(
+          config.headerLabels[i].isEmpty ? 'Колонка ${i + 1}' : config.headerLabels[i],
+          overflow: TextOverflow.ellipsis,
+        ),
+      ),
+    );
 
     return ListView(
       padding: const EdgeInsets.all(16),
       children: config.availableColumns.keys.map((field) {
-        
         // ОСОБЫЙ БЛОК ДЛЯ КАТЕГОРИИ
         if (field == 'category') {
-          if (config.categorySource == CategorySource.column) {
-            // Формат A: обычный выпадающий список (как было)
-            final indices = config.availableColumns['category']!;
-            if (indices.isEmpty) return const SizedBox.shrink();
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 20.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Категория (Колонка)', style: TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 8),
-                  DropdownButtonFormField<int?>(
-                    value: config.selectedColumns['category'],
-                    isExpanded: true,
-                    decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true),
-                    items: [
-                      const DropdownMenuItem(value: null, child: Text('Не импортировать')),
-                      ...indices.map((idx) => DropdownMenuItem(value: idx, child: Text(config.headerLabels[idx], overflow: TextOverflow.ellipsis))),
-                    ],
-                    onChanged: (val) => setState(() => config.selectedColumns['category'] = val),
-                  ),
-                ],
-              ),
-            );
-          } else {
-            // Формат B/C: Категории из разделителей + поле дефолта
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 20.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Категория (из разделителей)', style: TextStyle(fontWeight: FontWeight.bold)),
-                  const SizedBox(height: 8),
-                  if (config.detectedCategories.isNotEmpty)
+          return Padding(
+            padding: const EdgeInsets.only(bottom: 20.0),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Категория', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                const SizedBox(height: 8),
+                DropdownButtonFormField<int?>(
+                  value: config.selectedColumns['category'],
+                  isExpanded: true,
+                  decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true),
+                  items: [
+                    const DropdownMenuItem<int?>(value: null, child: Text('—')),
+                    ...allColumnItems,
+                  ],
+                  onChanged: (val) => setState(() {
+                    config.selectedColumns['category'] = val;
+                    if (val != null) {
+                      config.categorySource = CategorySource.column;
+                    } else {
+                      config.categorySource = config.detectedCategories.isNotEmpty
+                          ? CategorySource.separatorRows
+                          : CategorySource.fallbackOnly;
+                    }
+                  }),
+                ),
+                if (config.categorySource != CategorySource.column) ...[
+                  const SizedBox(height: 12),
+                  if (config.detectedCategories.isNotEmpty) ...[
+                    const Text(
+                      'Найдены категории в строках-разделителях (используются автоматически):',
+                      style: TextStyle(fontSize: 12, color: Colors.grey),
+                    ),
+                    const SizedBox(height: 6),
                     Wrap(
                       spacing: 8,
-                      children: config.detectedCategories.map((c) => Chip(label: Text(c))).toList(),
-                    )
-                  else
-                    const Text('Разделители не найдены. Будет использована категория по умолчанию.', style: TextStyle(fontSize: 12, color: Colors.orange)),
-                  
+                      runSpacing: 4,
+                      children: config.detectedCategories.map((c) => Chip(
+                        avatar: const Icon(Icons.check, size: 14, color: Colors.green),
+                        label: Text(c, style: const TextStyle(fontSize: 12)),
+                        backgroundColor: Colors.green.shade50,
+                        side: BorderSide(color: Colors.green.shade200),
+                      )).toList(),
+                    ),
+                  ] else
+                    const Text(
+                      'Разделители не найдены. Будет использована категория по умолчанию.',
+                      style: TextStyle(fontSize: 12, color: Colors.orange),
+                    ),
                   const SizedBox(height: 12),
                   TextFormField(
-                    key: ValueKey('fallback_${config.sheetName}'), // Важно для сохранения ввода
+                    key: ValueKey('fallback_${config.sheetName}'),
                     initialValue: config.fallbackCategory,
                     decoration: const InputDecoration(
                       labelText: 'Категория по умолчанию',
@@ -630,15 +814,12 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
                     onChanged: (val) => config.fallbackCategory = val.isEmpty ? 'Другое' : val,
                   ),
                 ],
-              ),
-            );
-          }
+              ],
+            ),
+          );
         }
 
-        // ОСТАЛЬНЫЕ ПОЛЯ (Название, Цена и т.д.)
-        final indices = config.availableColumns[field]!;
-        if (indices.isEmpty && field != 'name') return const SizedBox.shrink();
-
+        // ОСТАЛЬНЫЕ ПОЛЯ — все колонки доступны всегда
         return Padding(
           padding: const EdgeInsets.only(bottom: 20.0),
           child: Column(
@@ -651,8 +832,8 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
                 isExpanded: true,
                 decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true),
                 items: [
-                  const DropdownMenuItem(value: null, child: Text('Не импортировать')),
-                  ...indices.map((idx) => DropdownMenuItem(value: idx, child: Text(config.headerLabels[idx], overflow: TextOverflow.ellipsis))),
+                  const DropdownMenuItem<int?>(value: null, child: Text('—')),
+                  ...allColumnItems,
                 ],
                 onChanged: (val) => setState(() => config.selectedColumns[field] = val),
               ),
@@ -678,7 +859,38 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
         ),
         const SizedBox(height: 16),
         const Text('Рекомендуется оставить эту опцию включенной, чтобы случайно не удалить существующие данные.', style: TextStyle(color: Colors.grey)),
+        if (_headerUnitCount() > 0) ...[
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.blue.shade50,
+              border: Border.all(color: Colors.blue.shade200),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.info_outline, color: Colors.blue.shade700, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Для ${_headerUnitCount()} препаратов единица нормы будет взята из заголовка колонки «Норма». '
+                    'Если единица в ячейке нормы или в колонке «Ед. изм.» указана явно, она имеет приоритет.',
+                    style: TextStyle(color: Colors.blue.shade800, fontSize: 13),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ],
+    );
+  }
+  
+  int _headerUnitCount() {
+    if (_state == null) return 0;
+    return _state!.sheetStats.values.fold<int>(
+      0, (sum, s) => sum + s.usedHeaderDefaultUnit,
     );
   }
 
@@ -820,19 +1032,23 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
                     onChanged: (val) => _state!.typeMappings[rawType] = val.trim(),
                   ),
                   const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: standardTypes.map((t) {
-                      return ActionChip(
-                        label: Text(t, style: const TextStyle(fontSize: 12)),
-                        onPressed: () {
-                          setState(() {
-                            _state!.typeMappings[rawType] = t;
-                          });
-                        },
-                      );
-                    }).toList(),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: standardTypes.map((t) {
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ActionChip(
+                            label: Text(t, style: const TextStyle(fontSize: 12)),
+                            onPressed: () {
+                              setState(() {
+                                _state!.typeMappings[rawType] = t;
+                              });
+                            },
+                          ),
+                        );
+                      }).toList(),
+                    ),
                   ),
                 ],
               ),
@@ -864,6 +1080,15 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
           Text('Добавлено: ${res.added}', style: const TextStyle(fontSize: 16)),
           Text('Обновлено: ${res.updated}', style: const TextStyle(fontSize: 16)),
           Text('Пропущено: ${res.skipped}', style: const TextStyle(fontSize: 16)),
+          if (res.ignoredProblems > 0)
+            Text('Игнорированы проблемные препараты: ${res.ignoredProblems}',
+                style: const TextStyle(fontSize: 16, color: Colors.orange)),
+          if (res.savedWithEmpty > 0)
+            Text('Сохранены с пустыми полями: ${res.savedWithEmpty}',
+                style: const TextStyle(fontSize: 16, color: Colors.orange)),
+          if (res.nameConflicts > 0)
+            Text('Пропущены из-за конфликта имени в БД: ${res.nameConflicts}',
+                style: const TextStyle(fontSize: 16, color: Colors.red)),
           const SizedBox(height: 16),
           if (res.newCultures > 0 || res.newDiseases > 0)
             Text('В справочники добавлено: ${res.newCultures} культур, ${res.newDiseases} болезней.', style: const TextStyle(color: Colors.blue)),
@@ -892,7 +1117,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
   }
 
 
-    void _applyDuplicateChoice(DuplicateGroup group) {
+  void _applyDuplicateChoice(DuplicateGroup group) {
     final variantIdx = _state!.duplicateVariantIndexes[group.normalizedName];
     final prioritySheet = _state!.duplicatePriorities[group.normalizedName];
 
@@ -903,7 +1128,7 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
     );
 
     final idx = _state!.parsedProducts.indexWhere(
-      (p) => p.name.trim().toLowerCase() == group.normalizedName,
+      (p) => DataNormalizer.normalizeProductNameKey(p.name) == group.normalizedName,
     );
     if (idx != -1) _state!.parsedProducts[idx] = merged;
   }
@@ -960,6 +1185,114 @@ class _ImportWizardDialogState extends State<ImportWizardDialog> {
         },
       );
     }).toList();
+  }
+
+  Future<void> _handleProblemsAction() async {
+    final action = _state!.readProblemAction;
+    if (action == null) return;
+    await _finalizeParse(action: action);
+  }
+
+  Widget _buildProblemsStep() {
+    final problems = _state!.readProblems;
+
+    // Группируем по препарату (лист + строка + имя)
+    final Map<String, List<ReadProblem>> groups = {};
+    for (final p in problems) {
+      final key = '${p.sheetName}#${p.rowIndex}#${p.productName}';
+      groups.putIfAbsent(key, () => []).add(p);
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Найдено проблем: ${problems.length} (в ${groups.length} препаратах)',
+          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Некоторые значения в файле не удалось прочитать.',
+          style: TextStyle(color: Colors.grey),
+        ),
+        const SizedBox(height: 12),
+        Expanded(
+          child: ListView.builder(
+            itemCount: groups.length,
+            itemBuilder: (context, i) {
+              final key = groups.keys.elementAt(i);
+              final list = groups[key]!;
+              final first = list.first;
+              return Card(
+                margin: const EdgeInsets.symmetric(vertical: 4),
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        first.productName,
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${first.sheetName}, строка ${first.rowIndex}',
+                        style: const TextStyle(fontSize: 12, color: Colors.grey),
+                      ),
+                      const SizedBox(height: 6),
+                      ...list.map((p) => Padding(
+                            padding: const EdgeInsets.only(bottom: 2),
+                            child: Text(
+                              '• ${p.reason}: "${p.rawValue}"',
+                              style: const TextStyle(fontSize: 12, color: Colors.orange),
+                            ),
+                          )),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        const Divider(),
+        RadioListTile<ReadProblemAction>(
+          title: const Text('Игнорировать проблемные препараты (сохранить только валидные)'),
+          value: ReadProblemAction.ignore,
+          groupValue: _state!.readProblemAction,
+          onChanged: (v) => setState(() => _state!.readProblemAction = v),
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+        ),
+        RadioListTile<ReadProblemAction>(
+          title: const Text('Сохранить проблемные препараты с пустыми полями'),
+          value: ReadProblemAction.saveEmpty,
+          groupValue: _state!.readProblemAction,
+          onChanged: (v) => setState(() => _state!.readProblemAction = v),
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+        ),
+        const SizedBox(height: 8),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextButton.icon(
+              onPressed: () => ImportService.exportReadProblemsToExcel(problems),
+              icon: const Icon(Icons.download, size: 18),
+              label: const Text('Сохранить отчёт об ошибках'),
+            ),
+            TextButton.icon(
+              onPressed: () {
+                _state!.parsedRows.clear();
+                _state!.readProblemAction = null;
+                Navigator.pop(context);
+              },
+              icon: const Icon(Icons.close, size: 18, color: Colors.red),
+              label: const Text('Прервать импорт', style: TextStyle(color: Colors.red)),
+            ),
+          ],
+        ),
+      ],
+    );
   }
 
 }

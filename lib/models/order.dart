@@ -5,44 +5,55 @@ class OrderItem {
   final int? orderId;
   final int? productId;
   final String productName;
-  final double basePrice; 
-  final double discountPercent; 
+  final int basePriceCents;
+  final int discountBp;
   final double rate; 
+  final String? rateUnit;   // NEW: 'л/га', 'кг/га', 'мл/м²' и т.д.
   final double area; 
   final String packageUnit; // Оставляем, чтобы знать 'л' или 'кг'
+
+    /// Базовая цена в рублях (десятичная) — для UI/экспорта.
+  double get basePrice => basePriceCents / 100.0;
+
+  /// Скидка в процентах (знаковая: +N — скидка, −N — наценка).
+  double get discountPercent => discountBp / 100.0;
 
   OrderItem({
     this.id,
     this.orderId,
     this.productId,
     required this.productName,
-    required this.basePrice,
-    this.discountPercent = 0.0,
+    int? basePriceCents,
+    @Deprecated('Use basePriceCents') double? basePrice,
+    int? discountBp,
+    @Deprecated('Use discountBp') double? discountPercent,
     this.rate = 1.0,
+    this.rateUnit,
     this.area = 1.0,
-    this.packageUnit = 'ед.', // Оставляем
-  });
+    this.packageUnit = 'ед.',
+  })  : basePriceCents = basePriceCents ?? (basePrice != null ? (basePrice * 100).round() : 0),
+        discountBp = discountBp ?? (discountPercent != null ? (discountPercent * 100).round() : 0);
 
-  double get discountedPrice {
-    final copeck = (basePrice * 100 * (1 - discountPercent / 100)).round();
-    return copeck / 100;
-  }
+  int get discountedPriceCents =>
+      _roundHalfEven(basePriceCents * (10000 - discountBp) / 10000);
+
+  double get discountedPrice => discountedPriceCents / 100.0;
 
   double get requiredVolume => double.parse((area * rate).toStringAsFixed(3));
-  
-  double get totalPrice {
-    final copeck = (discountedPrice * requiredVolume * 100).round();
-    return copeck / 100;
-  }
+
+  int get totalPriceCents => _roundHalfEven(discountedPriceCents * requiredVolume);
+
+  double get totalPrice => totalPriceCents / 100.0;
 
   factory OrderItem.fromMap(Map<String, dynamic> map) {
     return OrderItem(
       id: map['id'] as int?,
       productId: map['product_id'] as int?,
       productName: map['product_name'] as String? ?? 'Без названия',
-      basePrice: (map['base_price'] as num?)?.toDouble() ?? 0.0,
-      discountPercent: (map['discount_percent'] as num?)?.toDouble() ?? 0.0,
+      basePriceCents: (map['base_price_cents'] as num?)?.toInt() ?? 0,
+      discountBp: (map['discount_bp'] as num?)?.toInt() ?? 0,
       rate: (map['rate'] as num?)?.toDouble() ?? 1.0,
+      rateUnit: map['rate_unit'] as String?,
       area: (map['area'] as num?)?.toDouble() ?? 1.0,
       packageUnit: map['package_unit'] as String? ?? 'ед.',
     );
@@ -53,9 +64,10 @@ class OrderItem {
       'order_id': orderId,
       'product_id': productId,
       'product_name': productName,
-      'base_price': basePrice,
-      'discount_percent': discountPercent,
+      'base_price_cents': basePriceCents,
+      'discount_bp': discountBp,
       'rate': rate,
+      'rate_unit': rateUnit,
       'area': area,
       'package_unit': packageUnit, // Убрали package_volume
     };
@@ -66,9 +78,12 @@ class OrderItem {
     int? orderId,
     int? productId,
     String? productName,
-    double? basePrice,
-    double? discountPercent,
+    int? basePriceCents,
+    @Deprecated('Use basePriceCents') double? basePrice,
+    int? discountBp,
+    @Deprecated('Use discountBp') double? discountPercent,
     double? rate,
+    String? rateUnit,
     double? area,
     String? packageUnit,
   }) {
@@ -77,9 +92,10 @@ class OrderItem {
       orderId: orderId ?? this.orderId,
       productId: productId ?? this.productId,
       productName: productName ?? this.productName,
-      basePrice: basePrice ?? this.basePrice,
-      discountPercent: discountPercent ?? this.discountPercent,
+      basePriceCents: basePriceCents ?? (basePrice != null ? (basePrice * 100).round() : this.basePriceCents),
+      discountBp: discountBp ?? (discountPercent != null ? (discountPercent * 100).round() : this.discountBp),
       rate: rate ?? this.rate,
+      rateUnit: rateUnit ?? this.rateUnit,
       area: area ?? this.area,
       packageUnit: packageUnit ?? this.packageUnit,
     );
@@ -104,7 +120,9 @@ class Order {
     required this.items,
   });
 
-  double get totalAmount => items.fold(0, (sum, item) => sum + item.totalPrice);
+  int get totalAmountCents => items.fold(0, (sum, item) => sum + item.totalPriceCents);
+
+  double get totalAmount => totalAmountCents / 100.0;
 
   factory Order.fromMap(Map<String, dynamic> map, List<OrderItem> items) {
     return Order(
@@ -122,11 +140,11 @@ class Order {
       'client_name': clientName,
       'order_date': orderDate.toIso8601String(),
       'status': status,
-      'total_amount': totalAmount,
+      'total_amount_cents': totalAmountCents,
       'notes': notes,
     };
   }
-  // ДОБАВИТЬ ЭТОТ МЕТОД:
+
   Order copyWith({
     int? id,
     String? clientName,
@@ -145,4 +163,12 @@ class Order {
     );
   }
 
+}
+
+int _roundHalfEven(double v) {
+  final floor = v.floor();
+  final diff = v - floor;
+  if (diff < 0.5) return floor;
+  if (diff > 0.5) return floor + 1;
+  return floor.isEven ? floor : floor + 1;
 }
