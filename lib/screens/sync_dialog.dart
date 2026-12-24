@@ -176,6 +176,7 @@ class _SyncDialogState extends State<SyncDialog> {
       productId: c.productId == 0 ? null : c.productId,
       productName: c.name,
       basePriceCents: c.basePriceCents,
+      catalogPriceCents: c.catalogPriceCents,
       discountBp: c.discountBp ?? 0,
       rate: c.rate,
       rateUnit: c.rateUnit,

@@ -162,8 +162,6 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
       final allProducts = await DatabaseHelper.instance.getAllProducts();
       final created = allProducts.where((p) => p.id == newId).firstOrNull;
 
-      // 1. Привязываем препарат ко всем заказам в БД по СТАРОМУ имени.
-      //    rate_unit / package_unit заполняются только если в заказе NULL / 'ед.'
       await DatabaseHelper.instance.relinkOrderItems(
         oldName,
         newId,
@@ -171,21 +169,29 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
         newPackageUnit: created?.derivePackageUnit(),
       );
 
-      // 2. Обновляем текущий заказ в памяти из БД (уже с привязкой и заполненными единицами)
-      final orders = await DatabaseHelper.instance.getAllOrders();
-      if (!mounted) return;
+      // Обновляем карту каталога, чтобы умная карточка увидела новую цену
+      await _loadCatalogPrices();
 
-      final currentOrderId = OrderManager.instance.activeOrder.value?.id;
-      if (currentOrderId != null) {
-        final updatedOrder = orders.firstWhere((o) => o.id == currentOrderId);
-        OrderManager.instance.setActiveOrder(updatedOrder);
-      }
+      final active = OrderManager.instance.activeOrder.value;
+      if (active != null) {
+        final updatedItems = active.items.map((it) {
+          if (it.productId != null) return it;
+          if (it.productName != oldName) return it;
+          return it.copyWith(
+            productId: newId,
+            catalogPriceCents: created?.priceCents,
+            rateUnit: it.rateUnit ?? created?.rateUnit,
+            packageUnit: (it.packageUnit.isEmpty || it.packageUnit == 'ед.')
+                ? (created?.derivePackageUnit() ?? it.packageUnit)
+                : it.packageUnit,
+          );
+        }).toList();
 
-      // 3. Синхронизируем калькулятор, если он синхронизирован с заказом
-      if (OrderManager.instance.isSyncedWithCalculator.value) {
-        CalculatorManager.instance.syncWithOrderItems(
-          OrderManager.instance.activeOrder.value?.items ?? [],
-        );
+        OrderManager.instance.updateItems(updatedItems);
+
+        if (OrderManager.instance.isSyncedWithCalculator.value) {
+          CalculatorManager.instance.syncWithOrderItems(updatedItems);
+        }
       }
 
       setState(() {});
@@ -297,6 +303,7 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
           productId: p.id,
           productName: p.name,
           basePriceCents: p.priceCents ?? 0,
+          catalogPriceCents: p.priceCents, 
           discountBp: 0,
           rate: rate,
           rateUnit: p.rateUnit,
@@ -330,11 +337,16 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
 
     final order = OrderManager.instance.activeOrder.value;
     if (order == null) return;
+    // Подтягиваем catalogPriceCents для позиций заказа (на случай загрузки из БД)
+    final orderItemsWithCatalog = order.items.map((item) {
+      if (item.catalogPriceCents != null || item.productId == null) return item;
+      return item.copyWith(catalogPriceCents: _catalogPriceCents[item.productId]);
+    }).toList();
 
     final mergedItems = await showDialog<List<OrderItem>>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => SyncDialog(calcItems: calcItems, orderItems: order.items),
+      builder: (_) => SyncDialog(calcItems: calcItems, orderItems: orderItemsWithCatalog),
     );
 
     if (mergedItems != null) {
@@ -350,8 +362,15 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Список препаратов заказа пуст')));
       return;
     }
-
-    CalculatorManager.instance.syncWithOrderItems(currentItems);
+    // Подтягиваем catalogPriceCents из актуального каталога для позиций, где его нет
+    final promotedItems = currentItems.map((item) {
+      if (item.catalogPriceCents != null || item.productId == null) return item;
+      final catPrice = _catalogPriceCents[item.productId];
+      return item.copyWith(catalogPriceCents: catPrice);
+    }).toList();
+    
+    OrderManager.instance.updateItems(promotedItems);
+    CalculatorManager.instance.syncWithOrderItems(promotedItems);
     OrderManager.instance.isSyncedWithCalculator.value = true;
     
     if (mounted) {
@@ -611,7 +630,7 @@ class _OrderEditScreenState extends State<OrderEditScreen> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             const Text('Итого к оплате:', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            Text('${Money.formatCents(totalCents)} ₽', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.green.shade700)),
+            Text('${Money.formatCentsWithSeparators(totalCents)} ₽', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.green.shade700)),
           ],
         ),
       ),
@@ -1140,7 +1159,7 @@ class _OrderItemCardState extends State<_OrderItemCard> {
                       ),
                       child: Center(
                         child: Text(
-                          '${Money.formatCents(widget.item.totalPriceCents)} ₽',
+                          '${Money.formatCentsWithSeparators(widget.item.totalPriceCents)} ₽',
                           style: TextStyle(fontWeight: FontWeight.bold, color: isUnlinked ? Colors.orange.shade900 : Colors.green, fontSize: 16),
                         ),
                       ),

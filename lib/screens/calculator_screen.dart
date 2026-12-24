@@ -122,6 +122,7 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
                                   productId: c.productId == 0 ? null : c.productId,
                                   productName: c.name,
                                   basePriceCents: c.basePriceCents,
+                                  catalogPriceCents: c.catalogPriceCents,
                                   discountBp: c.discountBp ?? 0,
                                   rate: c.rate,
                                   rateUnit: c.rateUnit,
@@ -202,7 +203,9 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
         children: [
           const Text('Итого к оплате:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
           Text(
-            totalCost != null ? '${totalCost.toStringAsFixed(2)} ₽' : '—',
+            totalCost != null
+              ? '${Money.formatCentsWithSeparators((totalCost * 100).round())} ₽'
+              : '—',
             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20, color: Colors.green.shade700),
           ),
         ],
@@ -370,6 +373,7 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
         productId: c.productId == 0 ? null : c.productId,
         productName: c.name,
         basePriceCents: c.basePriceCents,
+        catalogPriceCents: c.catalogPriceCents,
         discountBp: c.discountBp ?? 0,
         rate: c.rate,
         rateUnit: c.rateUnit,
@@ -423,6 +427,7 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
       productId: c.productId == 0 ? null : c.productId,
       productName: c.name,
       basePriceCents: c.basePriceCents,
+      catalogPriceCents: c.catalogPriceCents,
       discountBp: c.discountBp ?? 0,
       rate: c.rate,
       rateUnit: c.rateUnit,
@@ -549,7 +554,8 @@ class _CalculatorItemCardState extends State<_CalculatorItemCard> {
     final displayNum = item.displayNumerator;
     final displayDen = item.displayDenominator;
     final basePriceUnit = item.basePriceUnit;
-    final bool basePriceEditable = item.basePriceCents == 0 || item.productId == 0;
+    final bool basePriceEditable =
+        item.productId == 0 || item.catalogPriceCents == null || item.catalogPriceCents == 0;
     
     final priceUnit = item.rateNumerator ?? item.basePriceUnit;
     final priceValue = item.priceInRateNumerator;
@@ -572,7 +578,7 @@ class _CalculatorItemCardState extends State<_CalculatorItemCard> {
         : 'Цена за $denUnit: —';
 
     final totalCostStr = item.totalCost != null
-        ? '${item.totalCost!.toStringAsFixed(2)} ₽'
+        ? '${Money.formatCentsWithSeparators((item.totalCost! * 100).round())} ₽'
         : '—';
 
     // Кнопка ⇄: красная, если единица не определена или несовместима с ценой

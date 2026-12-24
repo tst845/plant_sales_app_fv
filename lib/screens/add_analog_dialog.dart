@@ -303,7 +303,7 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
                 const SizedBox(height: 16),
 
                 DropdownButtonFormField<String>(
-                  value: _selectedType,
+                  initialValue: _selectedType,
                   decoration: const InputDecoration(labelText: 'Тип препарата', border: OutlineInputBorder(), isDense: true),
                   items: _types.map((t) => DropdownMenuItem(value: t, child: Text(t))).toList(),
                   onChanged: (v) => setState(() => _selectedType = v!),
@@ -434,7 +434,7 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
                                 flex: 1,
                                 child: DropdownButtonFormField<String>(
                                   key: ValueKey('ing_unit_${idx}_$_ingredientsVersion'),
-                                  value: ing.unit,
+                                  initialValue: ing.unit,
                                   decoration: const InputDecoration(
                                     labelText: 'Ед. изм.',
                                     border: UnderlineInputBorder(),
@@ -493,7 +493,7 @@ class _AddAnalogDialogState extends State<AddAnalogDialog> {
                     Expanded(
                       flex: 1,
                       child: DropdownButtonFormField<String>(
-                        value: _rateUnit,
+                        initialValue: _rateUnit,
                         decoration: const InputDecoration(
                           border: OutlineInputBorder(),
                           isDense: true,

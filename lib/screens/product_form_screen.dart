@@ -317,7 +317,7 @@ String _stateLabel(String state) {
             const SizedBox(height: 16),
             
             DropdownButtonFormField<String>(
-              value: _selectedCategory,
+              initialValue: _selectedCategory,
               decoration: const InputDecoration(labelText: 'Категория *', border: OutlineInputBorder()),
               items: _categories.map((c) => DropdownMenuItem(value: c, child: Text(c))).toList(),
               onChanged: (v) => setState(() => _selectedCategory = v!),
@@ -345,7 +345,7 @@ String _stateLabel(String state) {
                 Expanded(
                   flex: 1,
                   child: DropdownButtonFormField<String>(
-                    value: _packageUnit,
+                    initialValue: _packageUnit,
                     decoration: const InputDecoration(border: OutlineInputBorder(), contentPadding: EdgeInsets.symmetric(horizontal: 8)),
                     items: _packageUnits.map((u) => DropdownMenuItem(value: u, child: Text(u))).toList(),
                     onChanged: (v) => setState(() => _packageUnit = v!),

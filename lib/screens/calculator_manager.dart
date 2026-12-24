@@ -12,6 +12,7 @@ class CalcItem {
   final int productId;
   final String name;
 
+  final int? catalogPriceCents; // цена в каталоге (null, если препарат не из каталога)
   /// Базовая цена в копейках.
   /// Может быть изменена пользователем, если в каталоге цена 0 или не задана.
   int basePriceCents;
@@ -56,6 +57,7 @@ class CalcItem {
   CalcItem({
     required this.productId,
     required this.name,
+    this.catalogPriceCents,
     int? basePriceCents,
     @Deprecated('Use basePriceCents') double? basePrice,
     this.basePriceUnit,
@@ -277,6 +279,7 @@ class CalculatorManager {
       CalcItem(
         productId: product.id!,
         name: product.name,
+        catalogPriceCents: product.priceCents,
         basePriceCents: product.priceCents ?? 0,
         basePriceUnit: basePriceUnit,
         rate: extractedRate,
@@ -309,6 +312,7 @@ class CalculatorManager {
       return CalcItem(
         productId: o.productId ?? 0,
         name: o.productName,
+        catalogPriceCents: o.catalogPriceCents ?? existing?.catalogPriceCents,
         basePriceCents: baseCents,
         basePriceUnit: o.packageUnit,
         rate: double.parse(o.rate.toStringAsFixed(3)),

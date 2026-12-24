@@ -87,4 +87,21 @@ class Money {
     if (baseCents == 0) return 0;
     return roundHalfEvenDiv(rubCents * 10000, baseCents);
   }
+
+// Отображение пробелов между разрядами: 10000000 -> 10 000 000
+  static String formatCentsWithSeparators(int? cents) {
+    if (cents == null) return '';
+    final formatted = formatCents(cents); // "12578600,00"
+    final parts = formatted.split(',');
+    final rub = parts[0];
+    final kop = parts.length > 1 ? parts[1] : '00';
+    final sign = rub.startsWith('-') ? '-' : '';
+    final digits = sign.isEmpty ? rub : rub.substring(1);
+    final buffer = StringBuffer();
+    for (int i = 0; i < digits.length; i++) {
+      if (i > 0 && (digits.length - i) % 3 == 0) buffer.write(' ');
+      buffer.write(digits[i]);
+    }
+    return '$sign$buffer,$kop';
+  } 
 }

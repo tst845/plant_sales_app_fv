@@ -6,6 +6,7 @@ class OrderItem {
   final int? productId;
   final String productName;
   final int basePriceCents;
+  final int? catalogPriceCents;
   final int discountBp;
   final double rate; 
   final String? rateUnit;   // NEW: 'л/га', 'кг/га', 'мл/м²' и т.д.
@@ -24,6 +25,7 @@ class OrderItem {
     this.productId,
     required this.productName,
     int? basePriceCents,
+    this.catalogPriceCents,
     @Deprecated('Use basePriceCents') double? basePrice,
     int? discountBp,
     @Deprecated('Use discountBp') double? discountPercent,
@@ -80,6 +82,7 @@ class OrderItem {
     String? productName,
     int? basePriceCents,
     @Deprecated('Use basePriceCents') double? basePrice,
+    int? catalogPriceCents,
     int? discountBp,
     @Deprecated('Use discountBp') double? discountPercent,
     double? rate,
@@ -93,6 +96,7 @@ class OrderItem {
       productId: productId ?? this.productId,
       productName: productName ?? this.productName,
       basePriceCents: basePriceCents ?? (basePrice != null ? (basePrice * 100).round() : this.basePriceCents),
+      catalogPriceCents: catalogPriceCents ?? this.catalogPriceCents,
       discountBp: discountBp ?? (discountPercent != null ? (discountPercent * 100).round() : this.discountBp),
       rate: rate ?? this.rate,
       rateUnit: rateUnit ?? this.rateUnit,

@@ -19,6 +19,7 @@ import 'need_collector_screen.dart';
 import 'need_mapping_screen.dart';
 import 'need_import_handler.dart';
 import '../services/export_service.dart';
+import '../utils/money.dart';
 
 
 class OrdersScreen extends StatefulWidget {
@@ -673,7 +674,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
                         );
                       }),
                       trailing: Text(
-                        '${item.totalPrice.toStringAsFixed(2)} ₽',
+                        '${Money.formatCentsWithSeparators((item.totalPrice * 100).round())} ₽',
                         style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.green),
                       ),
                     )),
@@ -684,7 +685,7 @@ class _OrdersScreenState extends State<OrdersScreen> {
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     Text(
-                      'Итого: ${order.totalAmount.toStringAsFixed(2)} ₽',
+                      '${Money.formatCentsWithSeparators((order.totalAmount * 100).round())} ₽',
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Colors.green),
                     ),
                   ],

@@ -927,7 +927,7 @@ class _NeedItemCardState extends State<_NeedItemCard> {
                                 width: 100,
                                 child: DropdownButtonFormField<String?>(
                                   isExpanded: true,
-                                  value: widget.item.displayRateUnit,
+                                  initialValue: widget.item.displayRateUnit,
                                   decoration: const InputDecoration(
                                     isDense: true,
                                     border: OutlineInputBorder(),

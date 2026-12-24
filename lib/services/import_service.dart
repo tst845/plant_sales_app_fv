@@ -637,7 +637,10 @@ class ImportService {
         ]);
       }
     }
-
+    final sheetsToDelete = excel.sheets.keys.where((name) => name != 'Дубли').toList();
+    for (final name in sheetsToDelete) {
+      excel.delete(name);
+    }
     final bytes = excel.save();
     if (bytes == null) return;
 
